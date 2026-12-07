@@ -2,10 +2,14 @@
 
 [English](README.md) | 简体中文
 
-本项目改编自 Valve Steam Machine 的 LED 灯带内核驱动
+本项目用 WLED、USB 或双路输出驱动 DIY 灯带，可支持 1–256 颗 LED。
+在非 SteamOS 系统上，通过兼容启动器启动 Steam 时，Steam 会以为自己运行在
+Steam Machine 使用的 SteamOS 上，这样自带的灯光设置就能控制灯带。这个处理
+只影响 Steam，不会修改系统真实的 `/etc/os-release` 文件。
+
+灯带驱动改编自 Valve 的 Steam Machine 驱动
 （`evlaV/linux-integration` 中的 `drivers/leds/rgb/leds-valve.c`），
-用于通过 WLED、USB 或双路输出驱动 1–256 颗 LED 的 DIY 灯带。
-本项目属于衍生作品，并非独立重写；请先阅读下文的“许可证与致谢”。
+属于衍生作品，并非独立重写。详情请见下文“许可证与致谢”。
 
 ## 快速上手
 
@@ -90,23 +94,19 @@ sysfs LED 控制属性
                       └── USB 串口 ───> 控制器
 ```
 
-这里有两个不同的设备名称：LED classdev 命名为 `valve-leds[N]`，
-与 Valve 的 `leds-valve.c` 一致。真实驱动只会绑定到符合 DMI 条件的
-Valve 硬件，因此在其他设备上不会发生冲突；保持名称一致也让使用固定
-路径的 SteamOS 组件有机会找到该设备。misc 桥接设备名为
-`steamos_wled`，因为真实硬件没有可匹配的对应设备。
+项目会把每颗灯注册成 Linux 可以控制的设备，并沿用 Valve 驱动使用的
+`valve-leds[N]` 名称，让 Steam 能找到它们。灯光数据随后交给桥接程序，
+再由桥接程序发送到 WLED 或 USB 控制器。
 
-**Steam 自带的 LED 设置界面要求 Steam 认为当前系统是 SteamOS。**
-已确认 Steam 客户端会通过 `Plat_IsSteamOS()` 限制一部分 SteamOS 专属
-功能；该判断检查 `/etc/os-release` 中的 `ID=`，而不是 DMI 或硬件型号。
-在 Bazzite 测试时，即使 sysfs 设备名称和权限正确，Steam 的灯光设置也
-不会写入 `valve-leds[N]`；通过兼容启动器向 Steam 呈现 SteamOS 身份后，
-灯效选择和逐灯颜色控制才会工作。只匹配 classdev 名称本身并不足以启用
-Steam 设置界面。
+**简单来说：兼容启动器启动 Steam 时，会让 Steam 客户端以为自己运行在
+Steam Machine 使用的 SteamOS 上。**这样才能使用 Steam 自带的灯光设置。
+这个处理只影响通过兼容启动器启动的 Steam，不会改写系统实际的
+`/etc/os-release` 文件。在 Bazzite 等非 SteamOS 系统上，即使灯带驱动
+已经正常工作，Steam 默认也不会控制灯带；通过兼容启动器启动后，灯效选择
+和逐灯调色才会生效。
 
-内核模块只负责提供与 `leds-valve.c` 形状一致的接口，并将状态变化交给
-用户空间；它不处理网络或动画。网络输出与动画由 `steamos_wled_bridge.py`
-负责。这样内核部分更小、更容易审查，也可以保持加载状态。
+内核模块负责接收灯光状态并交给桥接程序；桥接程序负责生成灯效并把数据
+发往 WLED 或 USB 控制器。网络通信和动画都由桥接程序处理。
 
 ### 数据格式
 
@@ -178,9 +178,9 @@ Steam 设置界面。
   `manual` 帧。桥接程序会在短暂且有上限的时间窗内合并连续逐灯写入，
   输出每个突发中的最新状态以减少中间帧闪烁，同时保留输入帧率统计。
 - 是否触发下载灯效由 Steam 客户端决定。如果客户端没有进入下载模式，
-  它就不会写入，桥接程序也没有帧可转发。目前已知只有 SteamOS 身份检查
-  会启用 Steam 的自定义灯效面板；下载模式在真实 Steam Machine 上观察到，
-  尚未在所有硬件验证，也不能由桥接程序主动触发。
+  它就不会写入，桥接程序也没有帧可转发。目前，Steam 只有识别到自己运行在
+  SteamOS 上，才会开放自定义灯效面板。下载灯效是在真实 Steam Machine 上
+  观察到的，尚未在所有硬件上验证，也不能由桥接程序主动开启。
 
 如果下载时灯带没有进度显示，关键是确认 Steam 有没有写入帧。可以看桥接
 程序日志，或使用下文的 `tools/led_watch.py`。
@@ -223,7 +223,7 @@ sudo ./install.sh --wled 192.168.1.50 --num-leds 8
 
 - **SteamOS：** 临时解除根文件系统只读状态，安装 `base-devel`、匹配的
   `linux-neptune-*-headers`、Tkinter 和 polkit，退出时恢复原状态。
-  SteamOS 已报告 `ID=steamos`，因此跳过兼容启动器。
+  SteamOS 本身就能通过 Steam 的识别，因此不需要兼容启动器。
 - **Bazzite / rpm-ostree：** 通过 `rpm-ostree` 分层安装缺少的构建和 GUI
   依赖。若系统事务正在运行或需要重启，按提示处理后重新运行安装器。
 - **CachyOS / Arch：** 查找当前内核所属软件包并安装匹配头文件、
@@ -270,10 +270,10 @@ sudo ./install.sh --no-prompt \
 
 ### Steam 兼容启动器与自启动
 
-兼容启动器需要原生 Steam（`/usr/bin/steam`）。Flatpak 版 Steam 在沙箱中
-无法访问本项目的内核设备。启动器只对 Steam 应用 `LD_PRELOAD` shim，
-不会改写系统 `/etc/os-release`。shim 安装在 `/opt/steamos-wled/spoof`；
-安装器目前只部署 64 位版本。
+兼容启动器需要原生 Steam（`/usr/bin/steam`）；Flatpak 版 Steam 受沙箱限制，
+无法访问本项目的灯带设备。通过兼容启动器启动 Steam 后，Steam 会把当前环境
+识别为 Steam Machine 使用的 SteamOS，从而启用自带的灯光设置。这个处理只
+对 Steam 生效，系统实际的 `/etc/os-release` 文件不会被修改。
 
 安装器会立即启用并启动 LED 桥接服务。在 Bazzite、Nobara 和 CachyOS 上，
 安装器会创建 `/usr/local/bin/steam-steamos-wled` 和
@@ -552,10 +552,9 @@ echo 'module steamos_wled +p' | sudo tee /sys/kernel/debug/dynamic_debug/control
 sudo dmesg -wH
 ```
 
-这是判断写入有没有到达驱动的可靠方式，可区分“属性没有被写入”和
-“写入了但桥接程序、WLED 或权限处理失败”。它也用于确认：Steam 真实的
-自定义界面只有在 `Plat_IsSteamOS()` 判断通过后才会写入 `valve-leds[N]`；
-`-testled` 创建的测试条目并不会访问真实设备。
+这能帮助判断问题出在哪里：Steam 有没有写入灯光数据，数据有没有到达驱动，
+以及桥接程序或 WLED 是否正常。Steam 自带的灯光设置需要通过兼容启动器打开；
+`-testled` 创建的测试灯条不会控制真实设备。
 
 ### 服务不断重启时
 
@@ -575,7 +574,7 @@ journalctl -u steamos-wled -n 40 --no-pager
 
 ## 技术记录
 
-Steam 自带的灯效界面要求 Steam 识别为 SteamOS；在 Bazzite 上已验证，
-通过兼容启动器可实现逐灯控制并输出到真实 WLED，且不会修改系统的
-`/etc/os-release`。OpenRGB + 主板 ARGB 曾作为替代方案评估；目前仍推荐
-ESP32 + WLED，以避免依赖主板 SMBus 和额外内核补丁。
+兼容启动器启动 Steam 时，会让它识别为 Steam Machine 使用的 SteamOS，
+但不会修改系统实际的 `/etc/os-release` 文件。在 Bazzite 上已验证，
+Steam 可以通过灯光设置逐颗控制 LED，并将效果输出到 WLED。目前推荐
+ESP32 + WLED；OpenRGB 加主板 ARGB 也试过，但依赖特定主板和额外配置。
