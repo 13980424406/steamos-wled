@@ -2,8 +2,10 @@
 """Desktop-mode settings application for steamos-wled."""
 
 import configparser
+import locale
 import os
 import shutil
+import socket
 import subprocess
 import threading
 import tkinter as tk
@@ -29,6 +31,7 @@ if __package__:
         save_language_preference,
         translate,
     )
+    from .discovery import discover as discover_wled
 else:
     from admin_helper import (
         CONFIG_PATH,
@@ -43,11 +46,13 @@ else:
         save_language_preference,
         translate,
     )
+    from discovery import discover as discover_wled
 
 
 ADMIN_HELPER = "/usr/local/libexec/steamos-wled-manager-admin"
 LAUNCHER = "/usr/local/bin/steam-steamos-wled"
 AUTOSTART_NAME = "steam-steamos-wled.desktop"
+EVENT_SOCKET = "/run/steamos-wled/events.sock"
 DEFAULTS = {
     "output_mode": "wled",
     "wled_host": "",
@@ -56,8 +61,63 @@ DEFAULTS = {
     "usb_serial_device": "/dev/ttyACM0",
     "usb_serial_baud": "115200",
     "usb_serial_protocol": "adalight",
+    "overlay_mode": "preempt",
+    "overlay_blend": "0.0",
+    "notify_overlay": "true",
+    "notify_duration": "3.5",
+    "achievement_overlay": "true",
+    "achievement_duration": "5.0",
+    "boot_animation": "true",
+    "shutdown_animation": "true",
+    "suspend_animation": "true",
+    "resume_animation": "true",
+    "temp_overlay": "false",
+    "temp_threshold_warm": "65",
+    "temp_threshold_hot": "80",
+    "temp_indicator_leds": "0",
+    "audio_overlay": "false",
+    "audio_mode": "gradient",
+    "audio_direction": "ltr",
+    "audio_release": "0.8",
 }
 OUTPUT_MODE_CODES = ("wled", "usb", "both")
+OVERLAY_MODE_CODES = ("preempt", "blend", "idle_only", "off")
+AUDIO_MODE_CODES = ("gradient", "solid", "pulse")
+AUDIO_DIRECTION_CODES = ("ltr", "rtl", "center")
+EXTRA_SETTINGS = (
+    "overlay_mode", "overlay_blend",
+    "notify_overlay", "notify_duration",
+    "achievement_overlay", "achievement_duration",
+    "boot_animation", "shutdown_animation", "suspend_animation",
+    "resume_animation",
+    "temp_overlay", "temp_threshold_warm", "temp_threshold_hot",
+    "temp_indicator_leds",
+    "audio_overlay", "audio_mode", "audio_direction", "audio_release",
+)
+
+
+def _as_bool(value, default=False):
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _decode_config_bytes(raw):
+    """Decode a config file written on any platform (see the bridge)."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    for encoding in ("utf-8-sig", locale.getpreferredencoding(False)):
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
 
 
 def load_settings(path=CONFIG_PATH, language="zh"):
@@ -65,10 +125,10 @@ def load_settings(path=CONFIG_PATH, language="zh"):
     parser.read_dict({"steamos-wled": DEFAULTS})
     try:
         if Path(path).exists():
-            with open(path, encoding="utf-8") as config_file:
-                parser.read_file(config_file)
+            parser.read_string(
+                _decode_config_bytes(Path(path).read_bytes()), source=str(path))
         section = "steamos-wled"
-        return {
+        settings = {
             "output_mode": parser.get(section, "output_mode").strip().lower(),
             "wled_host": parser.get(section, "wled_host").strip(),
             "wled_port": parser.get(section, "wled_port").strip(),
@@ -77,7 +137,10 @@ def load_settings(path=CONFIG_PATH, language="zh"):
             "usb_baud": parser.get(section, "usb_serial_baud").strip(),
             "usb_protocol": parser.get(section, "usb_serial_protocol").strip().lower(),
         }
-    except (OSError, configparser.Error) as exc:
+        for key in EXTRA_SETTINGS:
+            settings[key] = parser.get(section, key).strip()
+        return settings
+    except (OSError, UnicodeDecodeError, configparser.Error) as exc:
         raise RuntimeError(
             translate(language, "load_error", detail=exc)
         ) from exc
@@ -124,7 +187,7 @@ class Manager(tk.Tk):
             self.language = load_language_preference()
         except (OSError, ValueError) as exc:
             self._language_preference_error = exc
-        self.minsize(540, 500)
+        self.minsize(640, 660)
         self.resizable(False, False)
         self._busy = False
         self._config_load_failed = False
@@ -144,16 +207,17 @@ class Manager(tk.Tk):
         self._refresh_status()
 
     def _build_ui(self):
-        outer = ttk.Frame(self, padding=18)
+        outer = ttk.Frame(self, padding=16)
         outer.grid(row=0, column=0, sticky="nsew")
         self.columnconfigure(0, weight=1)
+        outer.columnconfigure(1, weight=1)
 
         self._text_widgets = {}
         self.language_var = tk.StringVar(value=LANGUAGE_NAMES[self.language])
         self._add_text_widget(
             "language",
             ttk.Label(outer),
-        ).grid(row=0, column=0, sticky="w", pady=(0, 8))
+        ).grid(row=0, column=0, sticky="w", pady=(0, 6))
         self.language_combo = ttk.Combobox(
             outer,
             textvariable=self.language_var,
@@ -161,17 +225,17 @@ class Manager(tk.Tk):
             state="readonly",
             width=14,
         )
-        self.language_combo.grid(row=0, column=1, sticky="e", pady=(0, 8))
+        self.language_combo.grid(row=0, column=1, sticky="e", pady=(0, 6))
         self.language_combo.bind(
             "<<ComboboxSelected>>",
             self._language_changed,
         )
         self.title_label = ttk.Label(outer, font=("", 16, "bold"))
         self._add_text_widget("header", self.title_label).grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(0, 4)
+            row=1, column=0, columnspan=2, sticky="w", pady=(0, 2)
         )
         self._add_text_widget("intro", ttk.Label(outer)).grid(
-            row=2, column=0, columnspan=2, sticky="w", pady=(0, 14)
+            row=2, column=0, columnspan=2, sticky="w", pady=(0, 10)
         )
 
         self.output_mode = tk.StringVar()
@@ -183,68 +247,54 @@ class Manager(tk.Tk):
         self.usb_baud = tk.StringVar()
         self.usb_protocol = tk.StringVar()
 
-        row = 3
-        self.output_mode_combo = self._combo(
-            outer,
-            row,
-            "output_mode",
-            self.output_mode,
-            (),
-        )
-        self.output_mode_combo.bind(
-            "<<ComboboxSelected>>",
-            self._output_mode_changed,
-        )
-        row += 1
-        self._entry(outer, row, "wled_host", self.wled_host)
-        row += 1
-        self._entry(outer, row, "wled_port", self.wled_port)
-        row += 1
-        self._entry(outer, row, "num_leds", self.num_leds)
-        row += 1
-        self._entry(outer, row, "usb_device", self.usb_device)
-        row += 1
-        self._combo(
-            outer,
-            row,
-            "usb_baud",
-            self.usb_baud,
-            tuple(str(value) for value in sorted(VALID_USB_BAUDS)),
-        )
-        row += 1
-        self._combo(
-            outer,
-            row,
-            "usb_protocol",
-            self.usb_protocol,
-            ("adalight", "json"),
-        )
-        row += 1
+        self.overlay_mode = tk.StringVar()
+        self._overlay_mode_value = "preempt"
+        self.overlay_blend = tk.StringVar()
+        self.notify_enabled = tk.BooleanVar(value=True)
+        self.notify_duration = tk.StringVar()
+        self.achievement_enabled = tk.BooleanVar(value=True)
+        self.achievement_duration = tk.StringVar()
+        self.boot_enabled = tk.BooleanVar(value=True)
+        self.shutdown_enabled = tk.BooleanVar(value=True)
+        self.suspend_enabled = tk.BooleanVar(value=True)
+        self.resume_enabled = tk.BooleanVar(value=True)
+        self.temp_enabled = tk.BooleanVar(value=False)
+        self.temp_warm = tk.StringVar()
+        self.temp_hot = tk.StringVar()
+        self.temp_indicator = tk.StringVar()
+        self.audio_enabled = tk.BooleanVar(value=False)
+        self.audio_mode = tk.StringVar()
+        self._audio_mode_value = "gradient"
+        self.audio_direction = tk.StringVar()
+        self._audio_direction_value = "ltr"
+        self.audio_release = tk.StringVar()
 
-        self.autostart = tk.BooleanVar(value=False)
-        if not _is_steamos() and Path(LAUNCHER).is_file():
-            self.autostart_checkbutton = ttk.Checkbutton(
-                outer,
-                variable=self.autostart,
-            )
-            self._add_text_widget("autostart", self.autostart_checkbutton).grid(
-                row=row, column=0, columnspan=2, sticky="w", pady=(8, 4)
-            )
-            row += 1
-            self.has_autostart = True
-        else:
-            self.has_autostart = False
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.grid(row=3, column=0, columnspan=2, sticky="nsew")
+        self.output_tab = ttk.Frame(self.notebook, padding=10)
+        self.events_tab = ttk.Frame(self.notebook, padding=10)
+        self.levels_tab = ttk.Frame(self.notebook, padding=10)
+        for tab in (self.output_tab, self.events_tab, self.levels_tab):
+            tab.columnconfigure(1, weight=1)
+            self.notebook.add(tab)
+        self._tabs = (
+            (self.output_tab, "tab_output"),
+            (self.events_tab, "tab_events"),
+            (self.levels_tab, "tab_levels"),
+        )
+        self._build_output_tab(self.output_tab)
+        self._build_events_tab(self.events_tab)
+        self._build_levels_tab(self.levels_tab)
 
         self._status_key = "status_checking"
         self._status_values = {}
         self.status = tk.StringVar()
         ttk.Label(outer, textvariable=self.status).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(8, 12)
+            row=4, column=0, columnspan=2, sticky="w", pady=(10, 10)
         )
-        row += 1
 
         buttons = ttk.Frame(outer)
-        buttons.grid(row=row, column=0, columnspan=2, sticky="ew")
+        buttons.grid(row=5, column=0, columnspan=2, sticky="ew")
         buttons.columnconfigure(0, weight=1)
         self.save_button = ttk.Button(buttons, command=self._apply)
         self._add_text_widget("save_apply", self.save_button)
@@ -254,17 +304,143 @@ class Manager(tk.Tk):
         self.uninstall_button.grid(row=0, column=1, sticky="ew", padx=(6, 0))
         self._apply_language()
 
+    def _build_output_tab(self, parent):
+        row = 0
+        self.output_mode_combo = self._combo(
+            parent, row, "output_mode", self.output_mode, ())
+        self.output_mode_combo.bind(
+            "<<ComboboxSelected>>",
+            self._output_mode_changed,
+        )
+        row += 1
+        self._entry(parent, row, "wled_host", self.wled_host)
+        self.detect_button = ttk.Button(parent, command=self._detect_wled)
+        self._add_text_widget("detect_wled", self.detect_button)
+        self.detect_button.grid(row=row, column=2, padx=(6, 0))
+        row += 1
+        self._entry(parent, row, "wled_port", self.wled_port)
+        row += 1
+        self._entry(parent, row, "num_leds", self.num_leds)
+        row += 1
+        self._entry(parent, row, "usb_device", self.usb_device)
+        row += 1
+        self._combo(
+            parent, row, "usb_baud", self.usb_baud,
+            tuple(str(value) for value in sorted(VALID_USB_BAUDS)),
+        )
+        row += 1
+        self._combo(
+            parent, row, "usb_protocol", self.usb_protocol,
+            ("adalight", "json"),
+        )
+        row += 1
+
+        self.autostart = tk.BooleanVar(value=False)
+        if not _is_steamos() and Path(LAUNCHER).is_file():
+            self.autostart_checkbutton = self._check(
+                parent, row, "autostart", self.autostart, columnspan=2,
+                pady=(8, 0))
+            self.has_autostart = True
+        else:
+            self.has_autostart = False
+            self.autostart_checkbutton = None
+
+    def _build_events_tab(self, parent):
+        row = 0
+        self._add_text_widget(
+            "events_intro",
+            ttk.Label(parent, wraplength=520, justify="left"),
+        ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        row += 1
+        self.overlay_mode_combo = self._code_combo(
+            parent, row, "overlay_policy", self.overlay_mode,
+            ("preempt", "blend", "idle_only", "off"), "policy_")
+        self.overlay_mode_combo.bind(
+            "<<ComboboxSelected>>", self._overlay_mode_changed)
+        row += 1
+        self._entry(parent, row, "overlay_blend", self.overlay_blend)
+        row += 1
+        self._check(parent, row, "notify_overlay", self.notify_enabled)
+        self._duration_entry(parent, row, "notify_duration",
+                             self.notify_duration)
+        row += 1
+        self._check(parent, row, "achievement_overlay",
+                    self.achievement_enabled)
+        self._duration_entry(parent, row, "achievement_duration",
+                             self.achievement_duration)
+        row += 1
+        self._check(parent, row, "boot_animation", self.boot_enabled)
+        self._check(parent, row, "shutdown_animation", self.shutdown_enabled,
+                    column=2)
+        row += 1
+        self._check(parent, row, "suspend_animation", self.suspend_enabled)
+        self._check(parent, row, "resume_animation", self.resume_enabled,
+                    column=2)
+        row += 1
+        tests = ttk.Frame(parent)
+        tests.grid(row=row, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        self._add_text_widget("test_events", ttk.Label(tests)).grid(
+            row=0, column=0, sticky="w", padx=(0, 8))
+        for index, (key, event) in enumerate((
+                ("test_notification", "notification"),
+                ("test_achievement", "achievement"))):
+            button = ttk.Button(
+                tests, command=lambda name=event: self._send_event(name))
+            self._add_text_widget(key, button)
+            button.grid(row=0, column=1 + index, padx=(0, 6))
+
+    def _build_levels_tab(self, parent):
+        row = 0
+        self._add_text_widget(
+            "levels_intro",
+            ttk.Label(parent, wraplength=520, justify="left"),
+        ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        row += 1
+        self._check(parent, row, "temp_overlay", self.temp_enabled,
+                    columnspan=3)
+        row += 1
+        self._entry(parent, row, "temp_threshold_warm", self.temp_warm)
+        row += 1
+        self._entry(parent, row, "temp_threshold_hot", self.temp_hot)
+        row += 1
+        self._entry(parent, row, "temp_indicator_leds", self.temp_indicator)
+        row += 1
+        self._check(parent, row, "audio_overlay", self.audio_enabled,
+                    columnspan=3, pady=(10, 3))
+        row += 1
+        self.audio_mode_combo = self._code_combo(
+            parent, row, "audio_mode", self.audio_mode,
+            ("gradient", "solid", "pulse"), "audio_")
+        self.audio_mode_combo.bind(
+            "<<ComboboxSelected>>", self._audio_mode_changed)
+        row += 1
+        self.audio_direction_combo = self._code_combo(
+            parent, row, "audio_direction", self.audio_direction,
+            ("ltr", "rtl", "center"), "dir_")
+        self.audio_direction_combo.bind(
+            "<<ComboboxSelected>>", self._audio_direction_changed)
+        row += 1
+        self._entry(parent, row, "audio_release", self.audio_release)
+
     def _add_text_widget(self, key, widget):
         self._text_widgets[key] = widget
         return widget
 
-    def _entry(self, parent, row, label, variable):
+    def _entry(self, parent, row, label, variable, column=1):
         self._add_text_widget(label, ttk.Label(parent)).grid(
             row=row, column=0, sticky="w", pady=4
         )
-        ttk.Entry(parent, textvariable=variable, width=34).grid(
-            row=row, column=1, sticky="ew", pady=4
+        entry = ttk.Entry(parent, textvariable=variable, width=28)
+        entry.grid(row=row, column=column, sticky="ew", pady=4)
+        return entry
+
+    def _duration_entry(self, parent, row, label, variable):
+        self._add_text_widget(label, ttk.Label(parent)).grid(
+            row=row, column=1, sticky="e", padx=(8, 6), pady=4
         )
+        entry = ttk.Entry(parent, textvariable=variable, width=8)
+        entry.grid(row=row, column=2, sticky="w", pady=4)
+        return entry
 
     def _combo(self, parent, row, label, variable, values):
         self._add_text_widget(label, ttk.Label(parent)).grid(
@@ -275,15 +451,114 @@ class Manager(tk.Tk):
             textvariable=variable,
             values=values,
             state="readonly",
-            width=31,
+            width=28,
         )
         combo.grid(row=row, column=1, sticky="ew", pady=4)
         return combo
+
+    def _code_combo(self, parent, row, label, variable, codes, prefix):
+        self._add_text_widget(label, ttk.Label(parent)).grid(
+            row=row, column=0, sticky="w", pady=4
+        )
+        combo = ttk.Combobox(
+            parent,
+            textvariable=variable,
+            state="readonly",
+            width=28,
+        )
+        combo.grid(row=row, column=1, columnspan=2, sticky="ew", pady=4)
+        combo._steamos_wled_codes = codes
+        combo._steamos_wled_prefix = prefix
+        return combo
+
+    def _check(self, parent, row, label, variable, column=0, columnspan=1,
+               pady=4):
+        widget = ttk.Checkbutton(parent, variable=variable)
+        self._add_text_widget(label, widget)
+        widget.grid(row=row, column=column, columnspan=columnspan,
+                    sticky="w", pady=pady)
+        return widget
+
+    def _code_from_label(self, variable, codes, prefix, current):
+        label = variable.get()
+        for code in codes:
+            if label == translate(self.language, prefix + code):
+                return code
+        return current
+
+    def _overlay_mode_changed(self, _event=None):
+        self._overlay_mode_value = self._code_from_label(
+            self.overlay_mode,
+            ("preempt", "blend", "idle_only", "off"),
+            "policy_", self._overlay_mode_value)
+
+    def _audio_mode_changed(self, _event=None):
+        self._audio_mode_value = self._code_from_label(
+            self.audio_mode, ("gradient", "solid", "pulse"),
+            "audio_", self._audio_mode_value)
+
+    def _audio_direction_changed(self, _event=None):
+        self._audio_direction_value = self._code_from_label(
+            self.audio_direction, ("ltr", "rtl", "center"),
+            "dir_", self._audio_direction_value)
+
+    def _detect_wled(self):
+        current = self.wled_host.get().strip()
+        self.detect_button.configure(state="disabled")
+
+        def worker():
+            try:
+                found = discover_wled(current=current)
+                self.after(0, self._detection_done, found, None)
+            except Exception as exc:
+                self.after(0, self._detection_done, [], exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _detection_done(self, found, error):
+        self.detect_button.configure(state="normal")
+        if error is not None:
+            messagebox.showwarning(
+                translate(self.language, "detect_title"),
+                translate(self.language, "detect_failed", detail=error),
+                parent=self,
+            )
+            return
+        if not found:
+            messagebox.showinfo(
+                translate(self.language, "detect_title"),
+                translate(self.language, "detect_none"),
+                parent=self,
+            )
+            return
+        self.wled_host.set(found[0])
+        key = "detect_many" if len(found) > 1 else "detect_found"
+        messagebox.showinfo(
+            translate(self.language, "detect_title"),
+            translate(self.language, key, host=found[0]),
+            parent=self,
+        )
+
+    def _send_event(self, event):
+        try:
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            try:
+                client.sendto(event.encode("utf-8"), EVENT_SOCKET)
+            finally:
+                client.close()
+        except OSError as exc:
+            messagebox.showwarning(
+                translate(self.language, "detect_title"),
+                translate(self.language, "test_failed", detail=exc),
+                parent=self,
+            )
 
     def _apply_language(self):
         self.title(translate(self.language, "title"))
         for key, widget in self._text_widgets.items():
             widget.configure(text=translate(self.language, key))
+        for tab, key in self._tabs:
+            self.notebook.tab(tab, text=translate(self.language, key))
         self.language_var.set(LANGUAGE_NAMES[self.language])
         self.output_mode_combo.configure(
             values=tuple(
@@ -292,6 +567,30 @@ class Manager(tk.Tk):
             )
         )
         self.output_mode.set(self._output_mode_label(self._output_mode_value))
+        self.overlay_mode_combo.configure(
+            values=tuple(
+                translate(self.language, f"policy_{code}")
+                for code in OVERLAY_MODE_CODES
+            )
+        )
+        self.overlay_mode.set(
+            translate(self.language, f"policy_{self._overlay_mode_value}"))
+        self.audio_mode_combo.configure(
+            values=tuple(
+                translate(self.language, f"audio_{code}")
+                for code in AUDIO_MODE_CODES
+            )
+        )
+        self.audio_mode.set(
+            translate(self.language, f"audio_{self._audio_mode_value}"))
+        self.audio_direction_combo.configure(
+            values=tuple(
+                translate(self.language, f"dir_{code}")
+                for code in AUDIO_DIRECTION_CODES
+            )
+        )
+        self.audio_direction.set(
+            translate(self.language, f"dir_{self._audio_direction_value}"))
         self._render_status()
 
     def _output_mode_label(self, code):
@@ -364,6 +663,40 @@ class Manager(tk.Tk):
         self.usb_device.set(settings["usb_device"])
         self.usb_baud.set(settings["usb_baud"])
         self.usb_protocol.set(settings["usb_protocol"])
+
+        overlay_mode = settings.get("overlay_mode", "preempt").lower()
+        self._overlay_mode_value = (
+            overlay_mode if overlay_mode in OVERLAY_MODE_CODES else "preempt"
+        )
+        self.overlay_blend.set(settings.get("overlay_blend", "0"))
+        self.notify_enabled.set(_as_bool(settings.get("notify_overlay"), True))
+        self.notify_duration.set(settings.get("notify_duration", "3.5"))
+        self.achievement_enabled.set(
+            _as_bool(settings.get("achievement_overlay"), True))
+        self.achievement_duration.set(
+            settings.get("achievement_duration", "5.0"))
+        self.boot_enabled.set(_as_bool(settings.get("boot_animation"), True))
+        self.shutdown_enabled.set(
+            _as_bool(settings.get("shutdown_animation"), True))
+        self.suspend_enabled.set(
+            _as_bool(settings.get("suspend_animation"), True))
+        self.resume_enabled.set(
+            _as_bool(settings.get("resume_animation"), True))
+        self.temp_enabled.set(_as_bool(settings.get("temp_overlay"), False))
+        self.temp_warm.set(settings.get("temp_threshold_warm", "65"))
+        self.temp_hot.set(settings.get("temp_threshold_hot", "80"))
+        self.temp_indicator.set(settings.get("temp_indicator_leds", "0"))
+        self.audio_enabled.set(_as_bool(settings.get("audio_overlay"), False))
+        audio_mode = settings.get("audio_mode", "gradient").lower()
+        self._audio_mode_value = (
+            audio_mode if audio_mode in AUDIO_MODE_CODES else "gradient"
+        )
+        direction = settings.get("audio_direction", "ltr").lower()
+        self._audio_direction_value = (
+            direction if direction in AUDIO_DIRECTION_CODES else "ltr"
+        )
+        self.audio_release.set(settings.get("audio_release", "0.8"))
+        self._apply_language()
         if self._config_load_failed:
             self.save_button.configure(state="disabled")
         if self.has_autostart:
@@ -397,6 +730,24 @@ class Manager(tk.Tk):
             "usb_device": self.usb_device.get(),
             "usb_baud": self.usb_baud.get(),
             "usb_protocol": self.usb_protocol.get(),
+            "overlay_mode": self._overlay_mode_value,
+            "overlay_blend": self.overlay_blend.get(),
+            "notify_overlay": self.notify_enabled.get(),
+            "notify_duration": self.notify_duration.get(),
+            "achievement_overlay": self.achievement_enabled.get(),
+            "achievement_duration": self.achievement_duration.get(),
+            "boot_animation": self.boot_enabled.get(),
+            "shutdown_animation": self.shutdown_enabled.get(),
+            "suspend_animation": self.suspend_enabled.get(),
+            "resume_animation": self.resume_enabled.get(),
+            "temp_overlay": self.temp_enabled.get(),
+            "temp_threshold_warm": self.temp_warm.get(),
+            "temp_threshold_hot": self.temp_hot.get(),
+            "temp_indicator_leds": self.temp_indicator.get(),
+            "audio_overlay": self.audio_enabled.get(),
+            "audio_mode": self._audio_mode_value,
+            "audio_direction": self._audio_direction_value,
+            "audio_release": self.audio_release.get(),
         }
 
     def _admin_command(self, args):
@@ -475,7 +826,7 @@ class Manager(tk.Tk):
     def _apply(self):
         raw = self._settings()
         try:
-            validate_settings(raw, language=self.language)
+            validated = validate_settings(raw, language=self.language)
         except (KeyError, ValueError) as exc:
             messagebox.showerror(
                 translate(self.language, "validation_error_title"),
@@ -489,19 +840,55 @@ class Manager(tk.Tk):
             "--language",
             self.language,
             "--output-mode",
-            raw["output_mode"],
+            validated["output_mode"],
             "--wled-host",
-            raw["wled_host"],
+            validated["wled_host"],
             "--wled-port",
-            raw["wled_port"],
+            str(validated["wled_port"]),
             "--num-leds",
-            raw["num_leds"],
+            str(validated["num_leds"]),
             "--usb-device",
-            raw["usb_device"],
+            validated["usb_device"],
             "--usb-baud",
-            raw["usb_baud"],
+            str(validated["usb_baud"]),
             "--usb-protocol",
-            raw["usb_protocol"],
+            validated["usb_protocol"],
+            "--overlay-mode",
+            validated["overlay_mode"],
+            "--overlay-blend",
+            "%g" % validated["overlay_blend"],
+            "--notify-overlay",
+            "on" if validated["notify_overlay"] else "off",
+            "--notify-duration",
+            "%g" % validated["notify_duration"],
+            "--achievement-overlay",
+            "on" if validated["achievement_overlay"] else "off",
+            "--achievement-duration",
+            "%g" % validated["achievement_duration"],
+            "--boot-animation",
+            "on" if validated["boot_animation"] else "off",
+            "--shutdown-animation",
+            "on" if validated["shutdown_animation"] else "off",
+            "--suspend-animation",
+            "on" if validated["suspend_animation"] else "off",
+            "--resume-animation",
+            "on" if validated["resume_animation"] else "off",
+            "--temp-overlay",
+            "on" if validated["temp_overlay"] else "off",
+            "--temp-threshold-warm",
+            "%g" % validated["temp_threshold_warm"],
+            "--temp-threshold-hot",
+            "%g" % validated["temp_threshold_hot"],
+            "--temp-indicator-leds",
+            str(validated["temp_indicator_leds"]),
+            "--audio-overlay",
+            "on" if validated["audio_overlay"] else "off",
+            "--audio-mode",
+            validated["audio_mode"],
+            "--audio-direction",
+            validated["audio_direction"],
+            "--audio-release",
+            "%g" % validated["audio_release"],
         ]
         if self.has_autostart:
             args.extend(

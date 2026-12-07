@@ -4,7 +4,19 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/lib/settings.sh"
 TEST_ROOT="$(mktemp -d)"
-trap 'rm -rf -- "$TEST_ROOT"' EXIT
+SERVER_PID=""
+cleanup() {
+	if [[ -n "$SERVER_PID" ]]; then
+		kill "$SERVER_PID" 2>/dev/null || true
+	fi
+	rm -rf -- "$TEST_ROOT"
+}
+trap cleanup EXIT
+
+fail() {
+	echo "FAIL: $*" >&2
+	exit 1
+}
 
 assert_invalid() {
 	local label="$1"
@@ -49,5 +61,77 @@ settings = load_config(sys.argv[1])
 assert settings["wled_host"] == "host&part%name"
 assert settings["usb_serial_device"] == "/dev/serial|adapter"
 PY
+
+# --- WLED discovery ------------------------------------------------------
+[[ "$(config_wled_host "$config")" == "host&part%name" ]] ||
+	fail "config_wled_host did not read the stored address"
+[[ -z "$(config_wled_host "$TEST_ROOT/absent.conf")" ]] ||
+	fail "config_wled_host read a missing file"
+
+# A fake WLED answers /json/info like the real firmware does.
+python3 - "$TEST_ROOT/port" <<'PY' &
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/json/info":
+            self.send_error(404)
+            return
+        body = json.dumps({
+            "ver": "0.14.0",
+            "leds": {"count": 30},
+            "udpport": 21324,
+            "wifi": {"signal": 80},
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+server = HTTPServer(("127.0.0.1", 0), Handler)
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    handle.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+SERVER_PID=$!
+
+for _ in $(seq 1 100); do
+	[[ -s "$TEST_ROOT/port" ]] && break
+	sleep 0.05
+done
+WLED_PORT_TEST="$(cat "$TEST_ROOT/port" 2>/dev/null || true)"
+[[ -n "$WLED_PORT_TEST" ]] || fail "fake WLED server did not start"
+FAKE="127.0.0.1:$WLED_PORT_TEST"
+
+[[ "$(wled_probe_hosts "$FAKE")" == "$FAKE" ]] ||
+	fail "wled_probe_hosts rejected a valid WLED device"
+[[ -z "$(wled_probe_hosts 127.0.0.1:1)" ]] ||
+	fail "wled_probe_hosts accepted an unreachable host"
+[[ -z "$(wled_probe_hosts)" ]] ||
+	fail "wled_probe_hosts should print nothing without arguments"
+
+saved_config="$TEST_ROOT/saved.conf"
+write_bridge_config "$saved_config" wled "$FAKE" 21324 17 \
+	/dev/ttyACM0 115200 adalight
+[[ "$(discover_wled_hosts "$saved_config")" == "$FAKE" ]] ||
+	fail "discover_wled_hosts did not reuse the working saved address"
+[[ -z "$(discover_wled_hosts "$TEST_ROOT/absent.conf")" ]] ||
+	fail "discover_wled_hosts invented a device"
+
+[[ "$(WLED_LOCAL_ADDRESS=10.1.2.3 wled_subnet_candidates | wc -l)" == "253" ]] ||
+	fail "wled_subnet_candidates did not cover the local /24"
+if WLED_LOCAL_ADDRESS=10.1.2.3 wled_subnet_candidates | grep -qxF "10.1.2.3"; then
+	fail "wled_subnet_candidates probed its own address"
+fi
+[[ -z "$(WLED_LOCAL_ADDRESS=not-an-ip wled_subnet_candidates)" ]] ||
+	fail "wled_subnet_candidates accepted a non-address"
 
 echo "Installer settings tests passed."

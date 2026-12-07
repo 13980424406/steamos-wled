@@ -22,10 +22,12 @@ sudo ./install.sh
 在交互式终端中，安装器会按顺序询问：
 
 1. 输出方式：`wled`、`usb` 或 `both`。
-2. 若选择 WLED，询问地址和端口。
-3. 若选择 USB，询问设备、波特率和协议。
-4. 物理 LED 数量。
-5. 在非 SteamOS 系统上，询问是否启用 Steam 桌面自启动。
+2. WLED 地址：先读取已有配置，再用 mDNS 和本地网段扫描查找，每个结果都会
+   通过 `/json/info` 校验；也可以手动输入。
+3. 若选择 WLED，询问 UDP 端口。
+4. 若选择 USB，询问设备、波特率和协议。
+5. 物理 LED 数量。
+6. 在非 SteamOS 系统上，询问是否启用 Steam 桌面自启动。
 
 每项都可按 Enter 接受显示的默认值。安装流程已在 Bazzite、CachyOS
 和 Nobara 上实测通过。
@@ -38,6 +40,7 @@ sudo ./install.sh
 - [快速上手](#快速上手)
 - [仓库结构](#仓库结构)
 - [工作原理](#工作原理)
+- [事件叠加层](#事件叠加层)
 - [一键安装与配置](#一键安装)
 - [验证安装](#验证安装)
 - [构建内核模块](#手动构建内核模块)
@@ -55,11 +58,11 @@ steamos-wled/
 ├── steamos-wled.service
 ├── kernel/                      # 内核模块、Kbuild 和 udev 规则
 ├── manager/                     # 中英文桌面设置与卸载界面
-├── lib/                         # 发行版检测、桌面快捷方式和设置校验
+├── lib/                         # 发行版检测、WLED 自动发现和设置校验
 ├── tests/                       # 安装器及内核构建布局测试
-├── bridge/                      # LED 数据桥接与 WLED/USB 输出
+├── bridge/                      # 灯带桥接、叠加层仲裁与事件来源
 ├── spoof/                       # 仅对 Steam 呈现 SteamOS 身份
-└── tools/led_watch.py           # 原始 LED 帧流诊断工具
+└── tools/                       # 帧流与事件诊断工具
 ```
 
 ## 许可证与致谢
@@ -90,6 +93,8 @@ sysfs LED 控制属性
                          │ read()
                          ▼
                     桥接程序
+                      ├── 灯效渲染器（Steam 效果）
+                      ├── 叠加层仲裁（事件、温度、音频）
                       ├── UDP DNRGB ──> WLED
                       └── USB 串口 ───> 控制器
 ```
@@ -203,6 +208,104 @@ Steam Machine 有一条 17 颗像素的 **Light Bar（灯带）**，以及电源
 不会尝试控制它。仓库历史也反映了这一区别：最初版本使用 18，之后对照上游
 驱动将默认值改为 17。
 
+## 事件叠加层
+
+系统事件可以临时接管灯带，结束后立刻把控制权交回 Steam。这里刻意区分两类
+叠加层：
+
+| 类型 | 成员 | 持续时长 | 是否接管 Steam |
+| --- | --- | --- | --- |
+| 事件型 | 启动、关机、休眠、唤醒、成就、通知 | 1–5 秒 | 是，结束后回放最新 Steam 帧 |
+| 状态型 | 温度、音频 VU | 数秒到数小时 | 默认接管（`preempt`） |
+
+温度和音频是**电平**而不是事件：CPU 会整局游戏保持高温，只要有声音 VU 表就应
+持续。因此两者都带滞回（默认 3 °C）和释放保持（温度 2 秒，音频静音后
+0.8 秒），避免读数在阈值附近抖动导致灯带闪烁。
+
+优先级从高到低：
+
+1. 关机 / 休眠 / 唤醒
+2. 成就
+3. 通知
+4. 启动动画与用户手动触发
+5. 温度 / 音频
+6. Steam
+
+事件永远优先；事件结束后，仍然成立的状态型叠加会自动恢复。最新 Steam 帧
+始终保存在内存中，所以释放叠加不会回放过期画面。
+
+事件型叠加不受 Steam 的“关闭”状态抑制：即使 Steam 已关闭灯效，通知和成就
+仍会闪烁，因为它们来自系统而不是 Steam。
+
+休眠或关机淡出结束后，灯带会**保持熄灭**：直到收到唤醒/启动事件，或 Steam
+在 1.5 秒宽限期之后重新输出帧才恢复（避免 D-Bus 事件丢失导致灯带一直黑到
+服务重启）。唤醒扫入使用独立的 `resume_color`，与启动颜色互不影响。
+
+`overlay_mode` 决定状态型叠加如何与 Steam 共存：
+
+| `overlay_mode` | 行为 |
+| --- | --- |
+| `preempt`（默认） | 温度/音频激活时独占整条灯带 |
+| `blend` | 按 `overlay_blend`（0–1）与 Steam 混合 |
+| `idle_only` | 仅当 Steam 超过 `overlay_idle_after` 秒没有输出时显示 |
+| `off` | 关闭全部叠加层 |
+
+使用默认 `preempt` 时，CPU 高于 `temp_threshold_warm` 或有声音期间，Steam 的
+呼吸/彩虹效果不可见，这是有意的取舍。若更希望保留 Steam 效果，可以降低阈值、
+用 `temp_indicator_leds` 只点亮少量灯珠，或改为 `blend`/`idle_only`。桌面
+管理器提供同样的四种模式。
+
+### 触发事件
+
+桥接程序监听本地 UNIX 数据报套接字
+（`/run/steamos-wled/events.sock`，权限 `0666`），每条数据报一条命令：
+
+```sh
+python3 tools/led_event.py achievement
+python3 tools/led_event.py notification 0,120,255 2.5
+python3 tools/led_event.py suspend
+python3 tools/led_event.py status    # 打印当前接管灯带的层
+python3 tools/led_event.py clear     # 取消待显示的事件层
+```
+
+`tools/led_event.py` 是源码目录中的工具，不会被安装；其他进程也可以直接写
+套接字：
+
+```sh
+printf 'achievement' | socat - UNIX-SENDTO:/run/steamos-wled/events.sock
+```
+
+游戏模式或 Decky 插件应使用这种方式：不需要 D-Bus、不需要用户会话总线，也
+不依赖第三方 Python 包。
+
+### 自动事件来源
+
+安装了 `python-dbus` 和 PyGObject 时，桥接程序会自动再启动两个来源；缺失时
+只记录一行日志并继续运行：
+
+- 会话总线 `org.freedesktop.Notifications` 信号，默认只处理
+  `desktop-entry`/应用名包含 Steam 的通知（`notify_only_steam`）。成就文案按
+  Steam 支持的多语言识别，不只匹配英文；
+- systemd-logind 的 `PrepareForSleep`，用于休眠和唤醒动画。
+
+即使两者都不可用，事件套接字仍能提供全部事件，因此该功能不依赖桌面环境。
+服务收到 `SIGTERM` 时会先播放关机动画再退出；`wled_power_control = true`
+会在启动和关机时通过 HTTP 开关 WLED。
+
+### 温度与音频
+
+`temp_overlay` 每 2 秒读取 `/sys/class/thermal/thermal_zone*/temp`、
+`/sys/class/drm/card*/device/hwmon/hwmon*/temp1_input` 和 `nvidia-smi`。
+`temp_indicator_leds` 可把指示限制在前 N 颗灯珠（`0` 表示整条）。
+
+`audio_overlay` 通过 `pw-record` 捕获默认 PipeWire 输出并显示 VU 表
+（`gradient`、`solid`、`pulse`；方向 `ltr`、`rtl`、`center`）。服务以 root
+运行时，需要把 `audio_user` 设为桌面用户，捕获才能进入该用户的会话；否则
+音频层保持关闭。
+
+两者默认关闭，因为激活期间会遮住 Steam 自身效果。所有设置位于
+`/etc/steamos-wled.conf`，也可以在桌面管理器中修改。
+
 ## 一键安装
 
 ### 启动安装器
@@ -268,6 +371,14 @@ sudo ./install.sh --no-prompt \
   --num-leds 64
 ```
 
+使用 `--no-prompt` 且未提供 `--wled` 时，升级会沿用已有的
+`/etc/steamos-wled.conf`。如需完全非交互地自动发现控制器，加上
+`--discover-wled`；安装器会扫描本地网段，没有设备响应时给出明确错误：
+
+```sh
+sudo ./install.sh --no-prompt --discover-wled --num-leds 64
+```
+
 ### Steam 兼容启动器与自启动
 
 兼容启动器需要原生 Steam（`/usr/bin/steam`）；Flatpak 版 Steam 受沙箱限制，
@@ -292,9 +403,16 @@ sudo ./install.sh --no-prompt \
 
 ### 桌面配置工具
 
-从桌面应用程序菜单打开 **SteamOS WLED Settings**。管理器可以配置输出模式、
-WLED 地址/端口、物理 LED 数量以及 USB 设备/波特率/协议。点击
-**Save and Apply** 会验证设置、写入 `/etc/steamos-wled.conf` 并重启桥接服务；
+从桌面应用程序菜单打开 **SteamOS WLED Settings**。管理器分为三个标签页：
+
+- **输出**：输出方式、WLED 地址/端口（**自动检测**会执行与安装器相同的
+  “已有地址 → mDNS → 本地扫描”流程）、物理 LED 数量、USB 设备/波特率/协议。
+- **事件灯效**：叠加策略（`preempt`、`blend`、`idle_only`、`off`）、通知与
+  成就持续时间、启动/关机/休眠/唤醒四个动画，以及预览通知和成就的按钮。
+- **温度 / 音频**：两个状态层、阈值、温度指示灯珠数、VU 模式/方向，以及
+  静音后的保持时间。
+
+点击 **Save and Apply** 会验证设置、写入 `/etc/steamos-wled.conf` 并重启桥接服务；
 窗口也会显示当前服务状态。
 
 管理器默认根据桌面语言选择中文或英文；语言选择器可以切换并保存当前桌面用户
@@ -378,7 +496,21 @@ CI 由 GitHub runner 执行，与开发者本机的操作系统无关。它不�
    sudo systemctl start steamos-wled.service
    ```
 
-5. 启用 Secure Boot 时，确认模块由已注册的密钥签名。内核升级后再次检查，
+5. 确认事件叠加层能接管并交回控制权：
+
+   ```sh
+   python3 tools/led_event.py status      # 空闲时应输出 "steam"
+   python3 tools/led_event.py achievement # 金色闪烁，然后恢复 Steam
+   python3 tools/led_event.py suspend     # 淡出
+   python3 tools/led_event.py resume      # 扫入
+   python3 tools/led_event.py status
+   ```
+
+   若闪烁没有出现，检查 `journalctl -u steamos-wled -b` 中是否有
+   `Event socket listening on ...`；没有的话说明套接字路径不可写，或已被
+   其他进程占用。
+
+6. 启用 Secure Boot 时，确认模块由已注册的密钥签名。内核升级后再次检查，
    确认服务能用匹配头文件重建模块。
 
 ## 手动构建内核模块
@@ -460,6 +592,8 @@ python3 bridge/steamos_wled_bridge.py --wled 192.168.1.50
 
 除 Python 3 标准库外不需要额外依赖。使用 `--debug` 输出详细日志；
 使用 `--device` 可指定非默认设备路径，`--port` 可指定 WLED UDP 端口。
+`--overlay-mode` 可临时覆盖配置中的叠加策略，`--no-overlays` 会关闭全部
+事件和状态叠加层，是判断“异常颜色来自桥接还是 Steam”的最快方法。
 按 Ctrl+C 可正常退出，
 退出前会关闭灯带。
 
@@ -470,22 +604,29 @@ cd bridge && python3 -m unittest -v
 ```
 
 Bridge 测试覆盖帧解析与合并、颜色映射、灯效渲染器帧计算、帧统计、输出
-fanout 隔离，以及 USB 串口编码/重连（包括伪终端测试）。这些测试不会加载
-内核模块，也不会在真实硬件上运行完整的阻塞式桥接服务。
+fanout 隔离，以及 USB 串口编码/重连（包括伪终端测试）。叠加层仲裁同样在
+测试范围内：事件过期、事件与状态层的优先级、滞回与释放时序、四种策略模式、
+事件套接字命令解析、通知分类、传感器解析，以及帧循环与叠加管理器之间的
+衔接（`test_overlays.py`、`test_events.py`、`test_system_state.py`）。
+这些测试不会加载内核模块，也不会在真实硬件上运行完整的阻塞式桥接服务。
 
 在仓库根目录运行管理器测试：
 
 ```sh
-python3 -m unittest manager.test_admin_helper manager.test_i18n
+python3 -m unittest manager.test_admin_helper manager.test_i18n \
+  manager.test_discovery
 ```
 
-覆盖设置校验、语言、自动启动、SteamOS 只读状态及配置回滚。Shell 测试为：
+覆盖设置校验（含叠加层设置）、语言、自动启动、SteamOS 只读状态及配置回滚，
+以及使用注入响应验证 WLED 发现与探测。Shell 测试为：
 
 ```sh
 bash tests/test_installer_platform.sh
 bash tests/test_installer_settings.sh
 bash tests/test_kernel_build_layout.sh
 ```
+
+其中设置测试会启动一个本地 `/json/info` 替身，用来验证安装器的探测逻辑。
 
 ### 尚无真实 LED 时的测试
 
@@ -543,6 +684,20 @@ sudo systemctl start steamos-wled
 它会输出帧速率、灯条状态，并在效果或参数改变时记录一行，便于区分
 “Steam 没有写入”和“桥接程序没有转发”。
 
+**叠加层：** 颜色异常或某个叠加层看似卡住时，先问桥接程序当前谁在控制灯带：
+
+```sh
+python3 tools/led_event.py status
+# {"governing": "temperature", "mode": "preempt"}
+```
+
+`governing` 为 `steam` 表示没有叠加层。迟迟不释放通常是电平仍高于阈值：温度
+有 3 °C 滞回，音频在静音后保留 0.8 秒，且两者还会额外保持
+`temp_release`/`audio_release` 秒。`clear` 只取消事件层（关机/休眠有自己的
+优先级），命令行加 `--no-overlays` 可在测试时关闭全部叠加。启动日志会为每个
+启用的来源记录一行：`Event socket listening on ...`、
+`Notification overlay: ...`、`Power events: ...`、`Audio overlay: ...`。
+
 **内核模块：** `enabled`、`effect`、通用字节字段和逐灯
 `brightness_set` 等写入路径都有 `dev_dbg()` 跟踪。跟踪默认关闭；
 启用后可以确认写入是否到达驱动：
@@ -555,6 +710,10 @@ sudo dmesg -wH
 这能帮助判断问题出在哪里：Steam 有没有写入灯光数据，数据有没有到达驱动，
 以及桥接程序或 WLED 是否正常。Steam 自带的灯光设置需要通过兼容启动器打开；
 `-testled` 创建的测试灯条不会控制真实设备。
+
+**配置文件编码：** `/etc/steamos-wled.conf` 以 UTF-8 读取；在 Windows 上保存
+过的文件（UTF-16 或 GBK 等旧代码页）会被容错解码，不会让服务陷入重启循环。
+无法解码的字节只影响注释，管理器下次保存时会写回 UTF-8。
 
 ### 服务不断重启时
 

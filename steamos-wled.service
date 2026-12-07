@@ -5,6 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+RuntimeDirectory=steamos-wled
+RuntimeDirectoryMode=0755
 ExecStart=/usr/bin/python3 /opt/steamos-wled/bridge/steamos_wled_bridge.py --device /dev/steamos_wled
 ExecStartPre=+/usr/local/bin/steamos-wled-load-module
 Restart=always

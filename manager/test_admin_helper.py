@@ -87,6 +87,61 @@ class ValidateSettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             admin_helper.validate_settings(self.settings)
 
+    def test_overlay_defaults_are_applied_to_older_settings(self):
+        result = admin_helper.validate_settings(self.settings)
+        self.assertEqual(result["overlay_mode"], "preempt")
+        self.assertEqual(result["overlay_blend"], 0.0)
+        self.assertTrue(result["notify_overlay"])
+        self.assertTrue(result["boot_animation"])
+        self.assertFalse(result["temp_overlay"])
+        self.assertFalse(result["audio_overlay"])
+        self.assertEqual(result["audio_mode"], "gradient")
+
+    def test_rejects_invalid_overlay_values(self):
+        cases = (
+            ({"overlay_mode": "sideways"}, "叠加策略"),
+            ({"overlay_blend": "1.5"}, "混合比例"),
+            ({"overlay_mode": "blend", "overlay_blend": "0"}, "大于 0"),
+            ({"notify_duration": "7200"}, "持续时间"),
+            ({"temp_threshold_warm": "85", "temp_threshold_hot": "80"},
+             "温度阈值"),
+            ({"temp_indicator_leds": "999"}, "灯珠数"),
+            ({"audio_release": "60"}, "保持时间"),
+            ({"audio_mode": "rainbow"}, "VU 模式"),
+            ({"audio_direction": "diagonal"}, "VU 方向"),
+            ({"temp_overlay": "maybe"}, "on/off"),
+        )
+        for overrides, message in cases:
+            with self.subTest(overrides=overrides):
+                settings = dict(self.settings, **overrides)
+                with self.assertRaisesRegex(ValueError, message):
+                    admin_helper.validate_settings(settings)
+
+    def test_accepts_overlay_settings_and_normalizes_types(self):
+        result = admin_helper.validate_settings(dict(
+            self.settings,
+            overlay_mode="Blend",
+            overlay_blend="0.25",
+            notify_overlay="off",
+            achievement_overlay="on",
+            temp_overlay="on",
+            temp_threshold_warm="60",
+            temp_threshold_hot="75",
+            temp_indicator_leds="3",
+            audio_overlay="on",
+            audio_mode="Pulse",
+            audio_direction="Center",
+            audio_release="1.5",
+        ))
+        self.assertEqual(result["overlay_mode"], "blend")
+        self.assertEqual(result["overlay_blend"], 0.25)
+        self.assertFalse(result["notify_overlay"])
+        self.assertTrue(result["achievement_overlay"])
+        self.assertTrue(result["temp_overlay"])
+        self.assertEqual(result["temp_indicator_leds"], 3)
+        self.assertEqual(result["audio_mode"], "pulse")
+        self.assertEqual(result["audio_direction"], "center")
+
 
 class HelperLocalizationImportTests(unittest.TestCase):
     def test_installed_helper_can_import_its_localization_module(self):
@@ -252,6 +307,40 @@ class ApplySettingsTests(unittest.TestCase):
             timeout=admin_helper.SYSTEMCTL_TIMEOUT,
         )
 
+    def test_writes_overlay_settings_with_the_legacy_pair_in_sync(self):
+        runner = mock.Mock(return_value=SimpleNamespace(returncode=0, stderr=""))
+        settings = dict(
+            self.settings,
+            overlay_mode="idle_only",
+            notify_overlay=False,
+            temp_overlay=True,
+            temp_threshold_warm="55",
+            temp_threshold_hot="70",
+            audio_mode="pulse",
+        )
+        admin_helper.apply_settings(settings, runner=runner)
+
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read(self.config_path)
+        section = "steamos-wled"
+        self.assertEqual(parser.get(section, "overlay_mode"), "idle_only")
+        self.assertEqual(parser.get(section, "overlay_over_steam"), "false")
+        self.assertEqual(parser.get(section, "overlay_enabled"), "true")
+        self.assertEqual(parser.get(section, "notify_overlay"), "false")
+        self.assertEqual(parser.get(section, "temp_overlay"), "true")
+        self.assertEqual(parser.get(section, "temp_threshold_warm"), "55")
+        self.assertEqual(parser.get(section, "audio_mode"), "pulse")
+
+    def test_off_mode_disables_overlays_in_the_config(self):
+        runner = mock.Mock(return_value=SimpleNamespace(returncode=0, stderr=""))
+        admin_helper.apply_settings(
+            dict(self.settings, overlay_mode="off"), runner=runner)
+
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read(self.config_path)
+        self.assertEqual(
+            parser.get("steamos-wled", "overlay_enabled"), "false")
+
     def test_restart_failure_restores_previous_configuration(self):
         original = b"[steamos-wled]\nwled_host = old-host\n"
         self.config_path.write_bytes(original)
@@ -320,6 +409,60 @@ class ApplySettingsTests(unittest.TestCase):
             admin_helper.apply_settings(self.settings, runner=runner)
         runner.assert_not_called()
         self.assertFalse(self.config_path.exists())
+
+
+class ConfigEncodingTests(unittest.TestCase):
+    """Configs written on Windows must not break the manager."""
+
+    def test_legacy_codepage_original_is_preserved_and_rewritten(self):
+        original = (
+            "[steamos-wled]\n# 中文注释\nwled_host = old-host\n"
+            "unknown_key = keep-me\n"
+        ).encode("gb18030")
+        settings = admin_helper.validate_settings({
+            "output_mode": "wled",
+            "wled_host": "192.168.1.50",
+            "wled_port": "21324",
+            "num_leds": "17",
+            "usb_device": "/dev/ttyACM0",
+            "usb_baud": "115200",
+            "usb_protocol": "adalight",
+        })
+        data = admin_helper._config_bytes(settings, original)
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(data.decode("utf-8"))
+        self.assertEqual(
+            parser.get("steamos-wled", "wled_host"), "192.168.1.50")
+        self.assertEqual(
+            parser.get("steamos-wled", "unknown_key"), "keep-me")
+
+    def test_utf16_original_is_rewritten_as_utf8(self):
+        original = "[steamos-wled]\nwled_host = old-host\n".encode("utf-16")
+        settings = admin_helper.validate_settings({
+            "output_mode": "wled",
+            "wled_host": "192.168.1.51",
+            "wled_port": "21324",
+            "num_leds": "17",
+            "usb_device": "/dev/ttyACM0",
+            "usb_baud": "115200",
+            "usb_protocol": "adalight",
+        })
+        data = admin_helper._config_bytes(settings, original)
+        self.assertFalse(data.startswith(b"\xff\xfe"))
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(data.decode("utf-8"))
+        self.assertEqual(
+            parser.get("steamos-wled", "wled_host"), "192.168.1.51")
+
+    def test_manager_loads_a_legacy_codepage_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "steamos-wled.conf"
+            path.write_bytes(
+                "[steamos-wled]\n# 中文注释\nwled_host = 10.0.0.9\n"
+                .encode("gb18030"))
+            settings = steamos_wled_manager.load_settings(
+                str(path), language="en")
+        self.assertEqual(settings["wled_host"], "10.0.0.9")
 
 
 if __name__ == "__main__":

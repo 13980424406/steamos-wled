@@ -26,10 +26,12 @@ import argparse
 import collections
 import colorsys
 import configparser
+import locale
 import logging
 import math
 import os
 import select
+import signal
 import socket
 import struct
 import sys
@@ -46,6 +48,17 @@ try:
 except ImportError:
     MAX_PIXELS = 256
     UsbSerialOutput = None
+
+from overlays import GOVERNING_STEAM, OverlayConfig, OverlayManager
+from overlays import EVENT_BOOT, EVENT_SHUTDOWN
+from events import (
+    DEFAULT_SOCKET,
+    EventSocketServer,
+    WledPower,
+    start_logind_listener,
+    start_notification_listener,
+)
+from system_state import AudioMonitor, TemperatureMonitor
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -86,6 +99,79 @@ SRC_NUM_LEDS = 17
 SRC_PIXEL_SIZE = 3
 MAX_OUTPUT_LEDS = 256
 
+# Overlay settings live in the same config file as the output settings.
+# Kept as strings here so OverlayConfig.from_mapping() does the coercion
+# and can reject a bad value without the bridge failing to start.
+OVERLAY_DEFAULTS = {
+    "overlay_enabled": "true",
+    "overlay_mode": "",
+    "overlay_over_steam": "true",
+    "overlay_blend": "0.0",
+    "overlay_idle_after": "1.0",
+    "notify_overlay": "true",
+    "notify_duration": "3.5",
+    "notify_color": "0,120,255",
+    "achievement_overlay": "true",
+    "achievement_duration": "5.0",
+    "achievement_color": "255,215,0",
+    "boot_animation": "true",
+    "boot_duration": "1.6",
+    "boot_color": "0,174,239",
+    "shutdown_animation": "true",
+    "shutdown_duration": "1.5",
+    "suspend_animation": "true",
+    "suspend_duration": "1.0",
+    "resume_animation": "true",
+    "resume_duration": "1.0",
+    "resume_color": "0,174,239",
+    "temp_overlay": "false",
+    "temp_threshold_warm": "65",
+    "temp_threshold_hot": "80",
+    "temp_hysteresis": "3",
+    "temp_release": "2.0",
+    "temp_indicator_leds": "0",
+    "audio_overlay": "false",
+    "audio_threshold": "0.02",
+    "audio_release": "0.8",
+    "audio_mode": "gradient",
+    "audio_direction": "ltr",
+    "audio_color_low": "0,255,0",
+    "audio_color_high": "255,0,0",
+    "audio_solid_color": "0,174,239",
+}
+
+# Wiring for the event sources; kept separate from the layer settings
+# above because these decide where events come from, not what they draw.
+EVENT_DEFAULTS = {
+    "event_socket": DEFAULT_SOCKET,
+    "event_socket_enabled": "true",
+    "notify_only_steam": "true",
+    "wled_power_control": "false",
+    "audio_user": "",
+}
+
+
+def _decode_config_bytes(raw):
+    """Decode a config file regardless of how it was written.
+
+    The file is normally UTF-8, but it is a plain text file users may
+    edit on another machine (Windows Notepad can save UTF-16 or a legacy
+    code page). A stray non-UTF-8 byte in a comment must not abort the
+    service, so the last resort replaces undecodable bytes; keys and
+    values are ASCII either way.
+    """
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    for encoding in ("utf-8-sig", locale.getpreferredencoding(False)):
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
+
 
 def load_config(path="/etc/steamos-wled.conf"):
     """Load installer configuration without requiring external dependencies."""
@@ -99,9 +185,11 @@ def load_config(path="/etc/steamos-wled.conf"):
         "usb_serial_protocol": "adalight",
     }
     cfg = configparser.ConfigParser(interpolation=None)
-    cfg.read_dict({"steamos-wled": defaults})
+    cfg.read_dict({"steamos-wled": dict(
+        dict(defaults, **OVERLAY_DEFAULTS), **EVENT_DEFAULTS)})
     if os.path.isfile(path):
-        cfg.read(path)
+        with open(path, "rb") as handle:
+            cfg.read_string(_decode_config_bytes(handle.read()), source=path)
     section = "steamos-wled"
     return {
         "output_mode": cfg.get(section, "output_mode").strip().lower(),
@@ -111,6 +199,8 @@ def load_config(path="/etc/steamos-wled.conf"):
         "usb_serial_device": cfg.get(section, "usb_serial_device").strip(),
         "usb_serial_baud": cfg.getint(section, "usb_serial_baud"),
         "usb_serial_protocol": cfg.get(section, "usb_serial_protocol").strip().lower(),
+        "overlay": {key: cfg.get(section, key) for key in OVERLAY_DEFAULTS},
+        "events": {key: cfg.get(section, key) for key in EVENT_DEFAULTS},
     }
 
 
@@ -156,17 +246,80 @@ def remap_rgb(rgb: list, output_leds: int):
 
 
 class RoutedSender:
-    """Adapter used by effect renderers and the main frame loop."""
+    """Adapter used by effect renderers and the main frame loop.
 
-    def __init__(self, fanout, output_leds):
+    When an OverlayManager is attached, every frame Steam publishes is
+    recorded as the base frame and replaced by the composed one, so a
+    notification, a lifecycle animation, or a temperature/audio layer
+    can temporarily own the strip without the writers ever knowing.
+    """
+
+    def __init__(self, fanout, output_leds, overlays=None):
         self.fanout = fanout
         self.output_leds = output_leds
+        self.overlays = overlays
 
     def send_rgb(self, rgb):
-        self.fanout.send_pixels(remap_rgb(rgb, self.output_leds))
+        pixels = remap_rgb(rgb, self.output_leds)
+        if self.overlays is None:
+            self.fanout.send_pixels(pixels)
+            return
+        self.overlays.set_base(pixels)
+        frame = self.overlays.compose()
+        if frame is not None:
+            self.fanout.send_pixels(frame)
+
+    def send_output(self, pixels):
+        """Send already-composed output pixels without touching the base."""
+        self.fanout.send_pixels(pixels)
 
     def close(self):
         self.fanout.close()
+
+
+class OverlayTicker:
+    """Keeps overlays moving while Steam publishes nothing.
+
+    Event expiry and a latched state layer both need a clock: with no
+    incoming frames, nothing would recompose the strip, so a shutdown
+    animation would freeze mid-sweep or a temperature color would stay
+    up forever after the CPU cooled down. The ticker only sends while an
+    overlay owns the strip (or on the frame that hands it back), so an
+    idle bridge costs nothing but a 30 Hz clock check.
+    """
+
+    INTERVAL = 1.0 / 30.0
+
+    def __init__(self, sender, overlays, interval=INTERVAL):
+        self.sender = sender
+        self.overlays = overlays
+        self.interval = interval
+        self._was_overlay = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name="led-overlay-ticker", daemon=True)
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def stop(self, timeout=1.0):
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout)
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            try:
+                governing = self.overlays.governing()
+                if governing == GOVERNING_STEAM and not self._was_overlay:
+                    continue
+                self._was_overlay = governing != GOVERNING_STEAM
+                frame = self.overlays.compose()
+                if frame is not None:
+                    self.sender.send_output(frame)
+            except Exception as exc:  # never take the bridge down
+                log.warning("Overlay tick failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -751,10 +904,85 @@ def build_outputs(output_mode: str, wled_host: str, wled_port: int,
     return outputs
 
 
+def _config_bool(value, default=True):
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+class _ShutdownRequested(Exception):
+    """Raised from the SIGTERM handler to unwind the blocking read loop."""
+
+
+def _request_shutdown(signum, frame):
+    raise _ShutdownRequested()
+
+
+def _start_event_sources(overlays, event_config, wled_host):
+    """Start the optional event sources. Returns (sources, power)."""
+    sources = []
+    power = None
+
+    if _config_bool(event_config.get("wled_power_control"), False) and wled_host:
+        power = WledPower(wled_host)
+        power.power_on_async()
+
+    only_steam = _config_bool(event_config.get("notify_only_steam"), True)
+    listener = start_notification_listener(overlays, only_steam=only_steam)
+    if listener is not None:
+        sources.append(listener)
+    logind = start_logind_listener(overlays)
+    if logind is not None:
+        sources.append(logind)
+
+    if overlays.config.temp_enabled:
+        sources.append(TemperatureMonitor(overlays).start())
+    if overlays.config.audio_enabled:
+        sources.append(AudioMonitor(
+            overlays, user=event_config.get("audio_user", "").strip()).start())
+
+    if _config_bool(event_config.get("event_socket_enabled"), True):
+        path = event_config.get("event_socket") or DEFAULT_SOCKET
+        server = EventSocketServer(overlays, path=path)
+        if server.start():
+            sources.append(server)
+    return sources, power
+
+
+def _stop_event_sources(sources):
+    for source in sources:
+        stop = getattr(source, "stop", None)
+        if stop is None:
+            continue
+        try:
+            stop()
+        except Exception as exc:
+            log.debug("Stopping event source failed: %s", exc)
+
+
+def _play_shutdown(sender, overlays, power=None):
+    """Run the shutdown fade, blank the strip, and power WLED down."""
+    try:
+        if overlays.trigger(EVENT_SHUTDOWN):
+            deadline = time.monotonic() + overlays.config.shutdown_duration + 0.35
+            while time.monotonic() < deadline:
+                frame = overlays.compose()
+                if frame is not None:
+                    sender.send_output(frame)
+                time.sleep(RENDER_INTERVAL)
+    finally:
+        if power is not None:
+            power.power_off()
+
+
 def run(wled_host: str, wled_port: int, device_path: str,
         output_leds: int = SRC_NUM_LEDS, output_mode: str = "wled",
         usb_device: str = "/dev/ttyACM0", usb_baud: int = 115200,
-        usb_protocol: str = "adalight"):
+        usb_protocol: str = "adalight", overlay_config=None,
+        event_config=None):
     num_leds = read_num_leds()
     log.info("Kernel module reports %d logical LEDs", num_leds)
     if num_leds != SRC_NUM_LEDS:
@@ -770,15 +998,30 @@ def run(wled_host: str, wled_port: int, device_path: str,
     outputs = build_outputs(output_mode, wled_host, wled_port,
                             usb_device, usb_baud, usb_protocol)
     fanout = FanoutOutput(outputs) if FanoutOutput is not None else outputs[0][1]
-    sender = RoutedSender(fanout, output_leds)
+    overlays = OverlayManager(output_leds, overlay_config or OverlayConfig())
+    sender = RoutedSender(fanout, output_leds, overlays)
+    event_config = event_config or {}
+    log.info("Overlay policy: %s", overlays.config.mode)
 
     fd = os.open(device_path, os.O_RDONLY)
+    try:
+        signal.signal(signal.SIGTERM, _request_shutdown)
+    except (ValueError, OSError):
+        pass
+    ticker = OverlayTicker(sender, overlays).start()
     log.info("Opened %s, entering read loop. Ctrl+C to stop.", device_path)
+
+    sources = []
+    power = None
+    if overlays.config.mode != "off":
+        overlays.trigger(EVENT_BOOT)
+        sources, power = _start_event_sources(overlays, event_config, wled_host)
 
     active_renderer = None
     active_key = None
     stats = FrameStats(num_leds)
     idle_logged = False
+    shutdown_requested = False
 
     try:
         while True:
@@ -877,16 +1120,25 @@ def run(wled_host: str, wled_port: int, device_path: str,
 
                 active_key = key
 
-    except KeyboardInterrupt:
-        log.info("Stopped by user.")
+    except (KeyboardInterrupt, _ShutdownRequested):
+        shutdown_requested = True
+        log.info("Stopping - playing the shutdown animation.")
     except OSError as e:
         log.error("Device error: %s", e)
         raise
     finally:
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        except (ValueError, OSError):
+            pass
+        _stop_event_sources(sources)
+        ticker.stop()
         if active_renderer:
             active_renderer.stop()
+        if shutdown_requested:
+            _play_shutdown(sender, overlays, power)
         os.close(fd)
-        sender.send_rgb([(0, 0, 0)] * num_leds)
+        sender.send_output([(0, 0, 0)] * output_leds)
         sender.close()
 
 
@@ -931,6 +1183,16 @@ def main():
         help="USB serial protocol (default adalight)",
     )
     parser.add_argument(
+        "--overlay-mode", choices=("preempt", "blend", "idle_only", "off"),
+        default=None,
+        help="how temperature/audio layers share the strip with Steam "
+             "(default from config, normally preempt)",
+    )
+    parser.add_argument(
+        "--no-overlays", action="store_true",
+        help="disable every system-event overlay layer",
+    )
+    parser.add_argument(
         "--debug", action="store_true",
         help="Enable debug logging",
     )
@@ -952,6 +1214,14 @@ def main():
     if output_mode == "wled" and not wled_host:
         parser.error("--wled is required for wled output mode")
 
+    overlay_config = OverlayConfig.from_mapping(config.get("overlay"))
+    if args.overlay_mode:
+        overlay_config.mode = args.overlay_mode
+        if args.overlay_mode == "blend" and overlay_config.blend <= 0:
+            overlay_config.blend = 0.5
+    if args.no_overlays:
+        overlay_config.mode = "off"
+
     try:
         run(
             wled_host,
@@ -962,6 +1232,8 @@ def main():
             usb_device=usb_device,
             usb_baud=usb_baud,
             usb_protocol=usb_protocol,
+            overlay_config=overlay_config,
+            event_config=config.get("events"),
         )
     except FileNotFoundError:
         log.error(

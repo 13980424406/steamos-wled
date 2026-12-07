@@ -26,6 +26,7 @@ STEAM_AUTOSTART=1
 STEAM_AUTOSTART_SET=0
 OUTPUT_MODE_SET=0
 WLED_HOST_SET=0
+WLED_DISCOVER=0
 WLED_PORT_SET=0
 NUM_LEDS_SET=0
 USB_DEVICE_SET=0
@@ -93,10 +94,49 @@ module_is_loaded() {
 		/proc/modules
 }
 
+# Ask the user for a WLED address, offering validated discoveries first.
+prompt_wled_host() {
+	local config_path="$1" default_host answer index
+	local -a found=()
+	default_host="$(config_wled_host "$config_path")"
+	[[ -n "$default_host" ]] || default_host="$WLED_HOST"
+
+	echo "Searching for a WLED device on the network..."
+	while IFS= read -r answer; do
+		[[ -n "$answer" ]] && found+=("$answer")
+	done < <(discover_wled_hosts "$config_path" --subnet)
+
+	if ((${#found[@]} == 1)); then
+		echo "Found WLED device: ${found[0]}"
+		read -rp "Use it? [Y/n]: " answer
+		if [[ ! "${answer,,}" =~ ^(n|no)$ ]]; then
+			printf '%s\n' "${found[0]}"
+			return 0
+		fi
+	elif ((${#found[@]} > 1)); then
+		echo "Found WLED devices:"
+		for index in "${!found[@]}"; do
+			printf '  %d) %s\n' "$((index + 1))" "${found[index]}"
+		done
+		read -rp "Select one (1-${#found[@]}), or press Enter for manual entry: " answer
+		if [[ "$answer" =~ ^[0-9]+$ ]] &&
+			((10#$answer >= 1 && 10#$answer <= ${#found[@]})); then
+			printf '%s\n' "${found[$((10#$answer - 1))]}"
+			return 0
+		fi
+	else
+		echo "No WLED device answered; enter its address manually."
+	fi
+
+	read -rp "WLED IP address [$default_host]: " answer
+	printf '%s\n' "${answer:-$default_host}"
+}
+
 usage() {
 	cat <<'EOF'
 Usage: sudo ./install.sh [options]
   --wled HOST             WLED IP address
+  --discover-wled         Scan the local network and use the first WLED found
   --port PORT             WLED UDP port (default 21324)
   --num-leds COUNT        Physical LED count (1-256)
   --output-mode MODE      wled, usb, or both
@@ -122,6 +162,7 @@ require_option_value() {
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--wled) require_option_value "$@"; WLED_HOST="$2"; WLED_HOST_SET=1; shift 2 ;;
+		--discover-wled) WLED_DISCOVER=1; shift ;;
 		--port) require_option_value "$@"; WLED_PORT="$2"; WLED_PORT_SET=1; shift 2 ;;
 		--num-leds) require_option_value "$@"; NUM_LEDS="$2"; NUM_LEDS_SET=1; shift 2 ;;
 		--output-mode) require_option_value "$@"; OUTPUT_MODE="$2"; OUTPUT_MODE_SET=1; shift 2 ;;
@@ -142,6 +183,18 @@ USB_PROTOCOL="${USB_PROTOCOL,,}"
 if [[ $EUID -ne 0 ]]; then
 	echo "Run as root: sudo $0"
 	exit 1
+fi
+
+# Unattended upgrades reuse the working address from the previous install
+# rather than demanding --wled again.
+if [[ "$NO_PROMPT" == "1" && "$WLED_HOST_SET" == "0" &&
+	"$OUTPUT_MODE" != "usb" && -f /etc/steamos-wled.conf ]]; then
+	SAVED_WLED_HOST="$(config_wled_host /etc/steamos-wled.conf 2>/dev/null || true)"
+	if [[ -n "$SAVED_WLED_HOST" ]]; then
+		WLED_HOST="$SAVED_WLED_HOST"
+		WLED_HOST_SET=1
+		echo "Reusing the WLED address from the existing configuration: $WLED_HOST"
+	fi
 fi
 
 PREFLIGHT_MODE="$OUTPUT_MODE"
@@ -373,6 +426,19 @@ if [[ "$IS_STEAMOS" == "1" ]]; then
 	STEAM_AUTOSTART=0
 fi
 
+if [[ "$WLED_DISCOVER" == "1" && "$WLED_HOST_SET" == "0" &&
+	"$OUTPUT_MODE" != "usb" ]]; then
+	echo "Scanning the local network for a WLED device..."
+	while IFS= read -r INPUT; do
+		WLED_HOST="$INPUT"
+		break
+	done < <(discover_wled_hosts /etc/steamos-wled.conf --subnet)
+	[[ -n "$WLED_HOST" ]] ||
+		die "No WLED device answered at /json/info on the local network. Pass --wled HOST or configure one manually."
+	WLED_HOST_SET=1
+	echo "Using discovered WLED device: $WLED_HOST"
+fi
+
 if [[ "$NO_PROMPT" == "0" && -t 0 ]]; then
 	echo ""
 	echo "======================================"
@@ -387,8 +453,7 @@ if [[ "$NO_PROMPT" == "0" && -t 0 ]]; then
 
 	if [[ "$OUTPUT_MODE" == "wled" || "$OUTPUT_MODE" == "both" ]]; then
 		if [[ "$WLED_HOST_SET" == "0" ]]; then
-			read -rp "WLED IP address [$WLED_HOST]: " INPUT
-			WLED_HOST="${INPUT:-$WLED_HOST}"
+			WLED_HOST="$(prompt_wled_host /etc/steamos-wled.conf)"
 		fi
 		if [[ "$WLED_PORT_SET" == "0" ]]; then
 			read -rp "WLED UDP port [$WLED_PORT]: " INPUT
@@ -430,6 +495,14 @@ USB_PROTOCOL="${USB_PROTOCOL,,}"
 validate_installer_settings \
 	"$OUTPUT_MODE" "$WLED_HOST" "$WLED_PORT" "$NUM_LEDS" \
 	"$USB_DEVICE" "$USB_BAUD" "$USB_PROTOCOL" || exit 1
+
+if [[ "$OUTPUT_MODE" != "usb" && -n "$WLED_HOST" ]]; then
+	if wled_probe_hosts "$WLED_HOST" | grep -qxF -- "$WLED_HOST"; then
+		echo "WLED device confirmed at $WLED_HOST."
+	else
+		echo "WARNING: No WLED answered at $WLED_HOST (/json/info). Continuing anyway."
+	fi
+fi
 
 DESK_USER="${SUDO_USER:-}"
 if [[ -z "$DESK_USER" || "$DESK_USER" == "root" ]]; then
@@ -548,15 +621,22 @@ mkdir -p "$INSTALL_DIR"/{bridge,kernel,spoof,manager,lib}
 install -m755 "$HERE/bridge/steamos_wled_bridge.py" "$INSTALL_DIR/bridge/"
 install -m644 "$HERE/bridge/output.py" "$INSTALL_DIR/bridge/"
 install -m755 "$HERE/bridge/usb_serial.py" "$INSTALL_DIR/bridge/"
+install -m644 "$HERE/bridge/overlays.py" "$INSTALL_DIR/bridge/"
+install -m644 "$HERE/bridge/events.py" "$INSTALL_DIR/bridge/"
+install -m644 "$HERE/bridge/system_state.py" "$INSTALL_DIR/bridge/"
 install -m755 "$HERE/bridge/test_steamos_wled_bridge.py" "$INSTALL_DIR/bridge/"
 install -m644 "$HERE/bridge/test_output.py" "$INSTALL_DIR/bridge/"
 install -m644 "$HERE/bridge/test_usb_serial.py" "$INSTALL_DIR/bridge/"
+install -m644 "$HERE/bridge/test_overlays.py" "$INSTALL_DIR/bridge/"
+install -m644 "$HERE/bridge/test_events.py" "$INSTALL_DIR/bridge/"
+install -m644 "$HERE/bridge/test_system_state.py" "$INSTALL_DIR/bridge/"
 install -m644 "$HERE/kernel/Makefile" "$HERE/kernel/steamos_wled.c" \
 	"$HERE/kernel/steamos_wled.h" "$INSTALL_DIR/kernel/"
 install -m644 "$HERE/kernel/Kbuild" "$INSTALL_DIR/kernel/Kbuild"
 install -m644 "$HERE/manager/__init__.py" \
 	"$HERE/manager/i18n.py" \
 	"$HERE/manager/admin_helper.py" \
+	"$HERE/manager/discovery.py" \
 	"$HERE/manager/steamos_wled_manager.py" "$INSTALL_DIR/manager/"
 install -m644 "$HERE/lib/platform.sh" "$INSTALL_DIR/lib/platform.sh"
 install -m755 "$HERE/uninstall.sh" "$INSTALL_DIR/uninstall.sh"

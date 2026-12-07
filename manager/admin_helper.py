@@ -3,6 +3,7 @@
 
 import argparse
 import configparser
+import locale
 import os
 import shutil
 import subprocess
@@ -28,11 +29,37 @@ SERVICE_NAME = "steamos-wled.service"
 UNINSTALL_PATH = Path("/opt/steamos-wled/uninstall.sh")
 AUTOSTART_NAME = "steam-steamos-wled.desktop"
 VALID_OUTPUT_MODES = {"wled", "usb", "both"}
+VALID_OVERLAY_MODES = {"preempt", "blend", "idle_only", "off"}
+VALID_AUDIO_MODES = {"gradient", "solid", "pulse"}
+VALID_AUDIO_DIRECTIONS = {"ltr", "rtl", "center"}
 VALID_USB_BAUDS = {
     115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1500000,
 }
 VALID_USB_PROTOCOLS = {"adalight", "json"}
 SYSTEMCTL_TIMEOUT = 30
+
+OVERLAY_BOOLEAN_DEFAULTS = {
+    "notify_overlay": True,
+    "achievement_overlay": True,
+    "boot_animation": True,
+    "shutdown_animation": True,
+    "suspend_animation": True,
+    "resume_animation": True,
+    "temp_overlay": False,
+    "audio_overlay": False,
+}
+
+
+def _bool_setting(settings, key, default, language="zh"):
+    value = settings.get(key, default)
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(translate(language, "overlay_boolean_invalid", setting=key))
 
 
 def validate_settings(settings, language="zh"):
@@ -69,7 +96,51 @@ def validate_settings(settings, language="zh"):
     if protocol not in VALID_USB_PROTOCOLS:
         raise ValueError(translate(language, "usb_protocol_invalid"))
 
-    return {
+    overlay_mode = str(settings.get("overlay_mode", "preempt")).strip().lower()
+    if overlay_mode not in VALID_OVERLAY_MODES:
+        raise ValueError(translate(language, "overlay_mode_invalid"))
+    try:
+        blend = float(settings.get("overlay_blend", 0.0))
+        notify_duration = float(settings.get("notify_duration", 3.5))
+        achievement_duration = float(
+            settings.get("achievement_duration", 5.0))
+        temp_warm = float(settings.get("temp_threshold_warm", 65.0))
+        temp_hot = float(settings.get("temp_threshold_hot", 80.0))
+        temp_indicator = int(settings.get("temp_indicator_leds", 0))
+        audio_release = float(settings.get("audio_release", 0.8))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            translate(language, "overlay_numeric_invalid")
+        ) from exc
+
+    if not 0.0 <= blend <= 1.0:
+        raise ValueError(translate(language, "overlay_blend_range"))
+    if overlay_mode == "blend" and blend <= 0:
+        raise ValueError(translate(language, "overlay_blend_required"))
+    for value in (notify_duration, achievement_duration):
+        if not 0.2 <= value <= 60.0:
+            raise ValueError(translate(language, "overlay_duration_range"))
+    if not -40.0 <= temp_warm < temp_hot <= 150.0:
+        raise ValueError(translate(language, "temp_threshold_invalid"))
+    if not 0 <= temp_indicator <= 256:
+        raise ValueError(translate(language, "temp_indicator_range"))
+    if not 0.0 <= audio_release <= 30.0:
+        raise ValueError(translate(language, "audio_release_range"))
+
+    audio_mode = str(settings.get("audio_mode", "gradient")).strip().lower()
+    if audio_mode not in VALID_AUDIO_MODES:
+        raise ValueError(translate(language, "audio_mode_invalid"))
+    audio_direction = str(
+        settings.get("audio_direction", "ltr")).strip().lower()
+    if audio_direction not in VALID_AUDIO_DIRECTIONS:
+        raise ValueError(translate(language, "audio_direction_invalid"))
+
+    overlay_flags = {
+        key: _bool_setting(settings, key, default, language)
+        for key, default in OVERLAY_BOOLEAN_DEFAULTS.items()
+    }
+
+    result = {
         "output_mode": mode,
         "wled_host": host,
         "wled_port": port,
@@ -77,7 +148,19 @@ def validate_settings(settings, language="zh"):
         "usb_device": device,
         "usb_baud": baud,
         "usb_protocol": protocol,
+        "overlay_mode": overlay_mode,
+        "overlay_blend": blend,
+        "notify_duration": notify_duration,
+        "achievement_duration": achievement_duration,
+        "temp_threshold_warm": temp_warm,
+        "temp_threshold_hot": temp_hot,
+        "temp_indicator_leds": temp_indicator,
+        "audio_mode": audio_mode,
+        "audio_direction": audio_direction,
+        "audio_release": audio_release,
     }
+    result.update(overlay_flags)
+    return result
 
 
 def atomic_write(path, data, mode=0o644, owner=None):
@@ -171,10 +254,29 @@ def _restore_readonly(was_readonly, language="zh"):
         ) from exc
 
 
+def _decode_config_bytes(raw):
+    """Decode a config file written on any platform (see the bridge)."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    for encoding in ("utf-8-sig", locale.getpreferredencoding(False)):
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+def _flag(value):
+    return "true" if value else "false"
+
+
 def _config_bytes(settings, original):
     config = configparser.ConfigParser(interpolation=None)
     if original is not None:
-        config.read_string(original.decode("utf-8"))
+        config.read_string(_decode_config_bytes(original))
     section = "steamos-wled"
     if not config.has_section(section):
         config.add_section(section)
@@ -186,6 +288,29 @@ def _config_bytes(settings, original):
         "usb_serial_device": settings["usb_device"],
         "usb_serial_baud": str(settings["usb_baud"]),
         "usb_serial_protocol": settings["usb_protocol"],
+        # The explicit mode wins in the bridge; keep the legacy pair in
+        # sync so an older bridge build still behaves the same.
+        "overlay_mode": settings["overlay_mode"],
+        "overlay_enabled": _flag(settings["overlay_mode"] != "off"),
+        "overlay_over_steam": _flag(
+            settings["overlay_mode"] in ("preempt", "blend")),
+        "overlay_blend": "%g" % settings["overlay_blend"],
+        "notify_overlay": _flag(settings["notify_overlay"]),
+        "notify_duration": "%g" % settings["notify_duration"],
+        "achievement_overlay": _flag(settings["achievement_overlay"]),
+        "achievement_duration": "%g" % settings["achievement_duration"],
+        "boot_animation": _flag(settings["boot_animation"]),
+        "shutdown_animation": _flag(settings["shutdown_animation"]),
+        "suspend_animation": _flag(settings["suspend_animation"]),
+        "resume_animation": _flag(settings["resume_animation"]),
+        "temp_overlay": _flag(settings["temp_overlay"]),
+        "temp_threshold_warm": "%g" % settings["temp_threshold_warm"],
+        "temp_threshold_hot": "%g" % settings["temp_threshold_hot"],
+        "temp_indicator_leds": str(settings["temp_indicator_leds"]),
+        "audio_overlay": _flag(settings["audio_overlay"]),
+        "audio_mode": settings["audio_mode"],
+        "audio_direction": settings["audio_direction"],
+        "audio_release": "%g" % settings["audio_release"],
     }
     for key, value in values.items():
         config.set(section, key, value)
@@ -387,6 +512,33 @@ def main(argv=None):
     apply_parser.add_argument("--usb-baud", required=True)
     apply_parser.add_argument("--usb-protocol", required=True)
     apply_parser.add_argument("--steam-autostart", choices=("on", "off"))
+    apply_parser.add_argument(
+        "--overlay-mode", choices=sorted(VALID_OVERLAY_MODES),
+        default="preempt",
+    )
+    apply_parser.add_argument("--overlay-blend", default="0")
+    apply_parser.add_argument("--notify-overlay", choices=("on", "off"))
+    apply_parser.add_argument("--notify-duration", default="3.5")
+    apply_parser.add_argument("--achievement-overlay", choices=("on", "off"))
+    apply_parser.add_argument("--achievement-duration", default="5.0")
+    apply_parser.add_argument("--boot-animation", choices=("on", "off"))
+    apply_parser.add_argument("--shutdown-animation", choices=("on", "off"))
+    apply_parser.add_argument("--suspend-animation", choices=("on", "off"))
+    apply_parser.add_argument("--resume-animation", choices=("on", "off"))
+    apply_parser.add_argument("--temp-overlay", choices=("on", "off"))
+    apply_parser.add_argument("--temp-threshold-warm", default="65")
+    apply_parser.add_argument("--temp-threshold-hot", default="80")
+    apply_parser.add_argument("--temp-indicator-leds", default="0")
+    apply_parser.add_argument("--audio-overlay", choices=("on", "off"))
+    apply_parser.add_argument(
+        "--audio-mode", choices=sorted(VALID_AUDIO_MODES),
+        default="gradient",
+    )
+    apply_parser.add_argument(
+        "--audio-direction", choices=sorted(VALID_AUDIO_DIRECTIONS),
+        default="ltr",
+    )
+    apply_parser.add_argument("--audio-release", default="0.8")
 
     uninstall_parser = subparsers.add_parser("uninstall")
     uninstall_parser.add_argument("--remove-config", action="store_true")
@@ -401,6 +553,12 @@ def main(argv=None):
         _require_root(args.language)
         if args.action == "apply":
             settings = vars(args)
+            # argparse stores the tri-state switches as "on"/"off"; the
+            # validator expects booleans (or their string spellings).
+            for key in OVERLAY_BOOLEAN_DEFAULTS:
+                value = settings.get(key)
+                if value is not None:
+                    settings[key] = value == "on"
             uid = None
             if args.steam_autostart is not None:
                 try:

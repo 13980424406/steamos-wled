@@ -20,10 +20,13 @@ sudo ./install.sh
 In an interactive terminal, it asks for settings in this order:
 
 1. Output mode (`wled`, `usb`, or `both`).
-2. WLED address and port, when the selected mode uses WLED.
-3. USB device, baud rate, and protocol, when the selected mode uses USB.
-4. Physical LED count.
-5. Steam desktop autostart on non-SteamOS systems.
+2. WLED address: existing configuration, then mDNS, then a scan of the
+   local network, each answer validated against `/json/info`; manual
+   entry stays available.
+3. WLED port, when the selected mode uses WLED.
+4. USB device, baud rate, and protocol, when the selected mode uses USB.
+5. Physical LED count.
+6. Steam desktop autostart on non-SteamOS systems.
 
 Press Enter at a prompt to accept its displayed default. The install flow
 has been tested successfully on Bazzite, CachyOS, and Nobara.
@@ -37,6 +40,7 @@ has been tested successfully on Bazzite, CachyOS, and Nobara.
 - [Quick start](#quick-start)
 - [Repository layout](#repository-layout)
 - [Architecture and behavior](#architecture)
+- [Event overlays](#event-overlays)
 - [Installation and configuration](#one-click-installation)
 - [Verification](#verification)
 - [Build the kernel module](#manual-kernel-module-build)
@@ -50,12 +54,12 @@ has been tested successfully on Bazzite, CachyOS, and Nobara.
 steamos-wled/
 ├── install.sh / uninstall.sh   # install and remove the project
 ├── kernel/                     # virtual LED module and udev rules
-├── bridge/                     # frame bridge with WLED/USB outputs
+├── bridge/                     # frame bridge, overlays, event sources
 ├── manager/                    # desktop settings and uninstall GUI
-├── lib/                        # shared installer helpers
+├── lib/                        # shared installer helpers and discovery
 ├── tests/                      # shell and Python tests
 ├── spoof/                      # SteamOS identity shim
-└── tools/                      # frame-stream diagnostics
+└── tools/                      # frame-stream and event diagnostics
 ```
 
 ## License and attribution
@@ -89,6 +93,8 @@ kernel module ──frame──> /dev/steamos_wled
                                │ read()
                                ▼
                          bridge process
+                           ├── effect renderer (Steam effects)
+                           ├── overlay arbitration (events, levels)
                            ├── UDP DNRGB ──> WLED
                            └── USB serial ─> controller
 ```
@@ -279,6 +285,119 @@ does not attempt to control it. The repository history reflects the
 distinction: the first revision used 18, and a later revision changed
 the default to 17 after comparison with the upstream driver.
 
+## Event overlays
+
+The strip can step in for system events and then hand control straight
+back to Steam. Two kinds of layer exist and are handled differently on
+purpose:
+
+| Kind | Layers | Lifetime | Takes over Steam |
+| --- | --- | --- | --- |
+| Event | boot, shutdown, suspend, resume, achievement, notification | 1–5 seconds | Yes, then restores the newest Steam frame |
+| State | temperature, audio VU | seconds to hours | Yes by default (`preempt`) |
+
+Temperature and audio are levels, not events: a warm CPU stays warm for
+a whole session, and any sound keeps the VU meter alive. Both therefore
+use hysteresis (3 °C by default) plus a release hold (2 s for
+temperature, 0.8 s after silence for audio), so a value sitting on its
+threshold cannot make the strip flicker.
+
+Priority, highest first:
+
+1. shutdown / suspend / resume
+2. achievement
+3. notification
+4. boot animation and user-triggered layers
+5. temperature / audio
+6. Steam
+
+An event always wins; when it ends, a state layer that is still active
+reappears on its own. The newest Steam frame is kept in memory the whole
+time, so releasing an overlay never replays a stale picture.
+
+Event layers are not suppressed by Steam's `off` state: a notification or
+an achievement still flashes when the client has switched the strip off,
+because those layers come from the system rather than from Steam.
+
+A suspend or shutdown fade ends with the strip **held dark**: it stays off
+until a resume/boot event, or until Steam publishes frames again after a
+1.5 s grace, so a missed D-Bus signal cannot leave the strip black until
+the service restarts. The wake-up sweep uses its own `resume_color`, which
+is independent of the boot color.
+
+`overlay_mode` selects how state layers share the strip:
+
+| `overlay_mode` | Behaviour |
+| --- | --- |
+| `preempt` (default) | Temperature/audio own the whole strip while active |
+| `blend` | Mix with Steam using `overlay_blend` (0–1) |
+| `idle_only` | Only draw when Steam has published nothing for `overlay_idle_after` seconds |
+| `off` | Disable every overlay |
+
+With the default `preempt`, Steam's breath/rainbow effects are hidden
+while the CPU is above `temp_threshold_warm` or while audio is playing.
+That is the intended trade-off; lower the thresholds, limit
+`temp_indicator_leds` to a few pixels, or switch to `blend`/`idle_only`
+if you would rather keep Steam's effects visible. The desktop manager
+exposes the same four modes.
+
+### Triggering events
+
+The bridge listens on a local UNIX datagram socket
+(`/run/steamos-wled/events.sock`, mode `0666`) and accepts one command
+per datagram:
+
+```sh
+python3 tools/led_event.py achievement
+python3 tools/led_event.py notification 0,120,255 2.5
+python3 tools/led_event.py suspend
+python3 tools/led_event.py status   # prints the layer that owns the strip
+python3 tools/led_event.py clear    # cancel pending event layers
+```
+
+`tools/led_event.py` is a source-tree utility and is not installed; any
+process can write to the socket instead:
+
+```sh
+printf 'achievement' | socat - UNIX-SENDTO:/run/steamos-wled/events.sock
+```
+
+This is the path to use from Game Mode or a Decky plugin: it needs no
+D-Bus, no session bus, and no third-party Python packages.
+
+### Automatic sources
+
+When `python-dbus` and PyGObject are installed, two more sources start
+on their own and degrade gracefully when absent:
+
+- the session `org.freedesktop.Notifications` signal, filtered to
+  notifications whose `desktop-entry`/app name mentions Steam
+  (`notify_only_steam`, default on). Achievement wording is recognized
+  in the languages Steam ships, not just English;
+- systemd-logind's `PrepareForSleep`, which drives suspend and resume.
+
+Without them the event socket still provides every event, so the feature
+never depends on a desktop environment. `SIGTERM` plays the shutdown
+animation before the service exits, and `wled_power_control = true`
+switches the controller on at start and off at shutdown.
+
+### Temperature and audio
+
+`temp_overlay` reads `/sys/class/thermal/thermal_zone*/temp`,
+`/sys/class/drm/card*/device/hwmon/hwmon*/temp1_input`, and `nvidia-smi`
+every 2 seconds. `temp_indicator_leds` limits the indication to the first
+N pixels (`0` = whole strip).
+
+`audio_overlay` captures the default PipeWire sink with `pw-record` and
+shows a VU meter (`gradient`, `solid`, or `pulse`; `ltr`, `rtl`, or
+`center`). Because the service runs as root, set `audio_user` to the
+desktop account so capture runs inside that user's session; otherwise
+capture is unavailable and the layer stays off.
+
+Both layers are disabled by default: they hide Steam's own effects while
+active. All settings live in `/etc/steamos-wled.conf` and are also
+editable from the desktop manager.
+
 ## One-click installation
 
 ### Run the installer
@@ -353,6 +472,16 @@ sudo ./install.sh --no-prompt \
   --num-leds 64
 ```
 
+With `--no-prompt` and no `--wled`, an existing
+`/etc/steamos-wled.conf` supplies the address on upgrades. To discover a
+controller without interaction, add `--discover-wled`; the installer
+scans the local network and fails with a clear message when nothing
+answers:
+
+```sh
+sudo ./install.sh --no-prompt --discover-wled --num-leds 64
+```
+
 ### Steam compatibility and startup
 
 Native Steam at `/usr/bin/steam` is required for the compatibility
@@ -382,10 +511,22 @@ duplicate Valve LED devices.
 ### Desktop configuration manager
 
 Open **SteamOS WLED Settings** from the desktop application menu. The
-manager lets you configure the output mode, WLED host/port, physical
-LED count, and USB device/baud/protocol. **Save and Apply** validates
-the settings, writes `/etc/steamos-wled.conf`, and restarts the bridge
-service; the window also displays the current service state.
+manager has three tabs:
+
+- **Output** — output mode, WLED host/port (with **Detect**, which runs
+  the same saved-host → mDNS → local-scan discovery as the installer),
+  physical LED count, and USB device/baud/protocol.
+- **Event effects** — overlay policy (`preempt`, `blend`, `idle_only`,
+  `off`), notification and achievement durations, and the four
+  boot/shutdown/suspend/resume animations, plus buttons that preview a
+  notification or an achievement on the strip.
+- **Temperature / Audio** — the two level layers, their thresholds, the
+  temperature indicator width, VU mode/direction, and the hold time
+  after silence.
+
+**Save and Apply** validates the settings, writes
+`/etc/steamos-wled.conf`, and restarts the bridge service; the window
+also displays the current service state.
 
 The manager selects Chinese or English from the desktop language by
 default; the language selector changes and saves the preference for the
@@ -486,7 +627,21 @@ target system.
    sudo systemctl start steamos-wled.service
    ```
 
-5. With Secure Boot enabled, verify that the module is signed by an enrolled
+5. Confirm the event overlays take over and hand control back:
+
+   ```sh
+   python3 tools/led_event.py status      # expect "steam" while idle
+   python3 tools/led_event.py achievement # gold flash, then Steam again
+   python3 tools/led_event.py suspend     # fade out
+   python3 tools/led_event.py resume      # sweep in
+   python3 tools/led_event.py status
+   ```
+
+   If the flash never appears, check `journalctl -u steamos-wled -b` for
+   `Event socket listening on ...`; if it is missing, the socket path is
+   not writable or another process owns it.
+
+6. With Secure Boot enabled, verify that the module is signed by an enrolled
    key. Repeat after a kernel update to confirm the service rebuilds against
    matching headers.
 
@@ -578,7 +733,10 @@ python3 bridge/steamos_wled_bridge.py --wled 192.168.1.50
 
 No dependencies beyond the Python 3 standard library. Use `--debug` for
 verbose logging, `--device` for a non-default device path, and `--port`
-for a non-default WLED UDP port.
+for a non-default WLED UDP port. `--overlay-mode` temporarily overrides
+the configured overlay policy and `--no-overlays` disables every event
+and level layer, which is the quickest way to tell whether a strange
+color comes from the bridge or from Steam itself.
 Ctrl+C exits cleanly and blanks the strip on the way out.
 
 ### Unit tests
@@ -590,20 +748,29 @@ cd bridge && python3 -m unittest -v
 The bridge suite covers frame parsing/coalescing, color remapping,
 effect-renderer frame calculations, frame statistics, output fanout
 isolation, and USB serial encoding/reconnect behavior (including a
-pseudo-terminal test). These tests do not load a kernel module or
-exercise the full blocking bridge service against physical hardware.
+pseudo-terminal test). It also covers the overlay arbitration:
+event expiry, priority between events and level layers, hysteresis and
+release timing, the four policy modes, the event-socket command parser,
+notification classification, sensor parsing, and the connection between
+the frame loop and the overlay manager
+(`test_overlays.py`, `test_events.py`, `test_system_state.py`).
+These tests do not load a kernel module or exercise the full blocking
+bridge service against physical hardware.
 
 From the repository root, the manager tests can be run with:
 
 ```sh
-python3 -m unittest manager.test_admin_helper manager.test_i18n
+python3 -m unittest manager.test_admin_helper manager.test_i18n \
+  manager.test_discovery
 ```
 
-They cover settings validation, localization, autostart handling,
-SteamOS read-only mode, and configuration rollback. The shell checks
-are `bash tests/test_installer_platform.sh`,
+They cover settings validation (including the overlay settings),
+localization, autostart handling, SteamOS read-only mode, configuration
+rollback, and WLED discovery/probing against injected responses. The
+shell checks are `bash tests/test_installer_platform.sh`,
 `bash tests/test_installer_settings.sh`, and
-`bash tests/test_kernel_build_layout.sh`.
+`bash tests/test_kernel_build_layout.sh`; the settings test also starts a
+local stand-in for `/json/info` to verify the installer's probe.
 
 ## Testing without real LEDs yet
 
@@ -672,6 +839,24 @@ and bar, plus a line whenever the effect or its parameters change, which
 makes a download's per-LED paint obvious and tells "Steam is not writing"
 apart from "the bridge dropped it".
 
+**Overlays:** when the strip shows the wrong color or a layer seems
+stuck, ask the bridge who owns it instead of guessing:
+
+```sh
+python3 tools/led_event.py status
+# {"governing": "temperature", "mode": "preempt"}
+```
+
+`governing` is `steam` when no overlay is active. A layer that never
+releases usually means a level is still above its threshold: temperature
+has a 3 °C hysteresis, audio is held 0.8 s after silence, and both stay
+latched for `temp_release`/`audio_release` seconds. `clear` cancels event
+layers only (shutdown/suspend keep their own priority), and
+`--no-overlays` on the command line disables everything for a test run.
+Startup logs one line per active source:
+`Event socket listening on ...`, `Notification overlay: ...`,
+`Power events: ...`, `Audio overlay: ...`.
+
 
 **Kernel module:** every write path (`enabled`, `effect`, the generic
 byte fields, and per-LED `brightness_set`) has `dev_dbg()` tracing,
@@ -692,8 +877,13 @@ doesn't touch `valve-leds[N]` at all unless `Plat_IsSteamOS()` passes
 (see below) - as opposed to `-testled`'s stub entries, which never
 touch it regardless.
 
-### If the service keeps restarting
+**Config file encoding:** `/etc/steamos-wled.conf` is read as UTF-8, but a
+file saved on Windows (UTF-16, or a legacy code page such as GBK) is
+decoded tolerantly instead of crashing the service loop; undecodable
+bytes only affect comments, and the manager rewrites the file as UTF-8 on
+the next save.
 
+### If the service keeps restarting
 Check what systemd actually runs before anything else:
 
 ```sh

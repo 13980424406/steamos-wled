@@ -79,3 +79,172 @@ with open(target, "w", encoding="utf-8") as destination:
     config.write(destination)
 PY
 }
+
+# ---------------------------------------------------------------------------
+# WLED discovery
+#
+# The order is deliberate: a host that already works stays first, then
+# mDNS results, and only then a bounded scan of the local /24. Nothing is
+# trusted without an HTTP probe of /json/info, so a stale config entry or
+# an unrelated web server on port 80 is never accepted as a WLED device.
+# ---------------------------------------------------------------------------
+WLED_PROBE_TIMEOUT=0.8
+WLED_PROBE_WORKERS=64
+
+config_wled_host() {
+	local path="$1"
+	[[ -f "$path" ]] || return 0
+	python3 - "$path" <<'PY'
+import configparser
+import sys
+
+parser = configparser.ConfigParser(interpolation=None)
+try:
+    with open(sys.argv[1], encoding="utf-8") as source:
+        parser.read_file(source)
+    host = parser.get("steamos-wled", "wled_host").strip()
+except (OSError, configparser.Error):
+    raise SystemExit(0)
+if host:
+    print(host)
+PY
+}
+
+wled_local_address() {
+	if [[ -n "${WLED_LOCAL_ADDRESS:-}" ]]; then
+		printf '%s\n' "$WLED_LOCAL_ADDRESS"
+		return 0
+	fi
+	command -v ip >/dev/null 2>&1 || return 1
+	ip -4 route get 1.1.1.1 2>/dev/null |
+		awk '{ for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit } }'
+}
+
+wled_mdns_candidates() {
+	local line name address txt
+	local -a browse=(avahi-browse -rpt _http._tcp)
+	command -v avahi-browse >/dev/null 2>&1 || return 0
+	if command -v timeout >/dev/null 2>&1; then
+		browse=(timeout 6 "${browse[@]}")
+	fi
+	while IFS= read -r line; do
+		[[ "$line" == "=;"* ]] || continue
+		# =;iface;proto;name;type;domain;hostname;address;port;txt
+		IFS=';' read -r -a fields <<< "$line"
+		((${#fields[@]} >= 8)) || continue
+		name="${fields[3]}"
+		address="${fields[7]}"
+		txt="${fields[8]:-}"
+		[[ "$address" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || continue
+		if [[ "${name,,}" == *wled* || "${txt,,}" == *wled* ]]; then
+			printf '%s\n' "$address"
+		fi
+	done < <("${browse[@]}" 2>/dev/null || true)
+}
+
+wled_subnet_candidates() {
+	local address base index
+	address="$(wled_local_address)" || return 0
+	[[ "$address" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 0
+	base="${address%.*}"
+	for index in $(seq 1 254); do
+		[[ "$base.$index" == "$address" ]] && continue
+		printf '%s\n' "$base.$index"
+	done
+}
+
+wled_probe_hosts() {
+	(($# > 0)) || return 0
+	STEAMOS_WLED_PROBE_TIMEOUT="$WLED_PROBE_TIMEOUT" \
+		STEAMOS_WLED_PROBE_WORKERS="$WLED_PROBE_WORKERS" \
+		python3 - "$@" <<'PY'
+import json
+import os
+import sys
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+timeout = float(os.environ.get("STEAMOS_WLED_PROBE_TIMEOUT", "0.8"))
+workers = int(os.environ.get("STEAMOS_WLED_PROBE_WORKERS", "64"))
+
+
+def probe(host):
+    try:
+        with urllib.request.urlopen(
+                "http://%s/json/info" % host, timeout=timeout) as response:
+            if response.status != 200:
+                return False
+            payload = response.read(8192)
+    except Exception:
+        return False
+    try:
+        info = json.loads(payload.decode("utf-8", "replace"))
+    except ValueError:
+        return False
+    if not isinstance(info, dict) or "ver" not in info:
+        return False
+    # WLED exposes these alongside "ver"; a generic web server on port
+    # 80 would not have them.
+    return any(key in info for key in ("leds", "udpport", "wifi"))
+
+
+hosts = []
+seen = set()
+for argument in sys.argv[1:]:
+    host = argument.strip()
+    if host and host not in seen:
+        seen.add(host)
+        hosts.append(host)
+if not hosts:
+    raise SystemExit(0)
+
+with ThreadPoolExecutor(max_workers=min(workers, len(hosts))) as pool:
+    results = list(pool.map(probe, hosts))
+
+for host, found in zip(hosts, results):
+    if found:
+        print(host)
+PY
+}
+
+# Print validated WLED hosts, best candidate first.
+#   discover_wled_hosts <existing-config-path> [--subnet]
+discover_wled_hosts() {
+	local config_path="${1:-}" scan_subnet=0
+	local host saved found=0
+	local -a ordered=()
+	[[ "${2:-}" == "--subnet" ]] && scan_subnet=1
+
+	if [[ -n "$config_path" ]]; then
+		saved="$(config_wled_host "$config_path")"
+		[[ -n "$saved" ]] && ordered+=("$saved")
+	fi
+	while IFS= read -r host; do
+		[[ -n "$host" ]] || continue
+		local duplicate=0 existing
+		if ((${#ordered[@]} > 0)); then
+			for existing in "${ordered[@]}"; do
+				[[ "$existing" == "$host" ]] && { duplicate=1; break; }
+			done
+		fi
+		((duplicate)) || ordered+=("$host")
+	done < <(wled_mdns_candidates)
+
+	if ((${#ordered[@]} > 0)); then
+		while IFS= read -r host; do
+			printf '%s\n' "$host"
+			found=1
+		done < <(wled_probe_hosts "${ordered[@]}")
+		if ((found)); then
+			return 0
+		fi
+	fi
+
+	((scan_subnet)) || return 0
+	local -a subnet=()
+	while IFS= read -r host; do
+		[[ -n "$host" ]] && subnet+=("$host")
+	done < <(wled_subnet_candidates)
+	((${#subnet[@]} > 0)) || return 0
+	wled_probe_hosts "${subnet[@]}"
+}

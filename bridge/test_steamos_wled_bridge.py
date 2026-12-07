@@ -35,6 +35,7 @@ Run with:
 import math
 import os
 import struct
+import tempfile
 import unittest
 from unittest import mock
 
@@ -52,6 +53,7 @@ from steamos_wled_bridge import (
     read_coalesced_frames,
     read_frame,
     remap_rgb,
+    load_config,
     BreathRenderer,
     PatrolRenderer,
     RainbowRenderer,
@@ -414,6 +416,42 @@ class TestBuildOutputs(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_outputs("wireless", "192.0.2.1", 21324,
                           "/dev/ttyACM0", 115200, "adalight")
+
+
+class TestLoadConfigEncoding(unittest.TestCase):
+    """A config edited on another OS must not take the service down."""
+
+    def _write(self, data):
+        handle, path = tempfile.mkstemp(suffix=".conf")
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def test_utf8_with_bom(self):
+        path = self._write(
+            "\ufeff[steamos-wled]\nwled_host = 10.0.0.5\nnum_leds = 64\n"
+            .encode("utf-8"))
+        settings = load_config(path)
+        self.assertEqual(settings["wled_host"], "10.0.0.5")
+        self.assertEqual(settings["num_leds"], 64)
+
+    def test_legacy_chinese_codepage_comments(self):
+        path = self._write(
+            "[steamos-wled]\n# 由中文注释写入\nwled_host = 10.0.0.6\n"
+            "num_leds = 32\n".encode("gb18030"))
+        settings = load_config(path)
+        self.assertEqual(settings["wled_host"], "10.0.0.6")
+        self.assertEqual(settings["num_leds"], 32)
+        self.assertEqual(settings["output_mode"], "wled")
+
+    def test_utf16_from_windows_notepad(self):
+        path = self._write(
+            "[steamos-wled]\nwled_host = 10.0.0.7\nnum_leds = 8\n"
+            .encode("utf-16"))
+        settings = load_config(path)
+        self.assertEqual(settings["wled_host"], "10.0.0.7")
+        self.assertEqual(settings["num_leds"], 8)
 
 
 if __name__ == "__main__":
