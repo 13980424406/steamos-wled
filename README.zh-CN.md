@@ -4,7 +4,7 @@
 
 本项目改编自 Valve Steam Machine 的 LED 灯带内核驱动
 （`evlaV/linux-integration` 中的 `drivers/leds/rgb/leds-valve.c`），
-用于通过 WLED 驱动任意长度的 DIY 灯带。本项目属于衍生作品，并非独立重写；
+用于通过 WLED 或 USB 驱动 1–256 颗 LED 的 DIY 灯带。本项目属于衍生作品，并非独立重写；
 请先阅读下文的“许可证与致谢”。
 
 ```
@@ -75,8 +75,8 @@ Steam 设置界面。
 读取时会得到一帧：8 字节头部（`enabled`、`effect_index`、`delay`、
 `breath_offset`、`breath_level`、`patrol_num`、`color_shift`、
 `brightness_scale`），再跟随 2 字节小端序的 `num_leds`，以及
-`num_leds * 3` 字节的 RGB 数据。RGB 表示每颗 LED 当前的颜色，
-只有在 `manual` 模式下才有意义。
+`num_leds * 3` 字节的 RGB 数据。`manual` 和 `normal` 会直接透传这些颜色；
+`breath` 和 `patrol` 将其作为每颗 LED 的基础颜色，`rainbow` 则自行生成颜色。
 
 灯珠数也可以从 `/sys/module/steamos_wled/parameters/num_leds` 单独读取。
 桥接程序会在打开字符设备之前读取它，以正确设置帧缓冲区大小。
@@ -145,6 +145,24 @@ Steam 设置界面。
 
 如果下载时灯带没有进度显示，关键是确认 Steam 有没有写入帧。可以看桥接
 程序日志，或使用下文的 `tools/led_watch.py`。
+
+### 灯带与指示灯：为什么是 17 而不是 18
+
+Steam Machine 有一条 17 颗像素的 **Light Bar（灯带）**，以及电源键位置一颗
+独立的彩色 **Indicator LED（指示灯）**。Valve 的
+[Steam Machine LED 参考文档](https://help.steampowered.com/en/faqs/view/6945-03B8-1EC9-0237)
+将两者分别描述：例如接通交流电后灯带熄灭、指示灯白色呼吸；在正常状态下
+指示灯可以是白色或蓝色，故障时会变红。指示灯有独立于可自定义灯带的状态行为。
+
+上游 `leds-valve.c` 驱动也明确区分两者：`VALVE_NUM_LEDS` 是 17，驱动只注册
+`valve-leds[0..16]`。驱动还定义了独立的 `VALVE_PORT_BRIGHTNESS_PWRBTN`
+寄存器和 `VALVE_BRIGHTNESS_CTRL_PWRBTN_BIT`，但不会写入它们。这些定义并不
+构成本项目可用的指示灯控制接口。
+
+因此，18 是两类灯的总数，不是 18 颗可寻址灯带像素。本项目只暴露和驱动
+17 颗逻辑灯带 LED。现有公开驱动接口没有提供指示灯控制方式，所以本项目
+不会尝试控制它。仓库历史也反映了这一区别：最初版本使用 18，之后对照上游
+驱动将默认值改为 17。
 
 ## 一键安装
 
@@ -222,7 +240,7 @@ sudo systemctl start steamos-wled.service
 兼容启动器需要原生 Steam（`/usr/bin/steam`）。Flatpak 版 Steam 在沙箱中
 无法访问本项目的内核设备。
 
-不带命令行选项时，安装器会交互式显示默认配置：
+在交互式终端中，若未通过命令行指定对应选项，安装器会显示可编辑的默认配置：
 
 - 输出方式：`wled`、`usb` 或 `both`
 - WLED IP 地址和 UDP 端口
@@ -230,7 +248,7 @@ sudo systemctl start steamos-wled.service
 - 实际输出 LED 数量
 
 按 Enter 使用显示的默认值。命令行参数会覆盖对应的提示。使用
-`--no-prompt` 可进行无人值守/脚本安装，例如：
+`--no-prompt` 可进行无人值守/脚本安装；此时需通过参数提供所有必需设置，例如：
 
 ```sh
 sudo ./install.sh --no-prompt \
@@ -256,22 +274,35 @@ sudo ./install.sh --no-prompt \
 自动启动会打开 Steam 主窗口，而不是静默启动到托盘。原生 Steam 不存在时
 会跳过兼容启动器。SteamOS 跳过桌面启动器和自动启动设置。
 
-在桌面模式下，可以从应用程序菜单打开 **SteamOS WLED Settings** 配置输出。
-点击 **Save and Apply** 会验证参数、写入配置并重启服务。在非 SteamOS
-系统上，管理器还允许切换 Steam 桌面登录自动启动。SteamOS 保存配置时会
-临时解除只读状态，并在完成后恢复原状态。管理器会根据桌面语言默认选择
-中文或英文，也可手动切换；选择会保存给当前桌面用户。
+### 桌面配置工具
+
+从桌面应用程序菜单打开 **SteamOS WLED Settings**。管理器可以配置输出模式、
+WLED 地址/端口、物理 LED 数量以及 USB 设备/波特率/协议。点击
+**Save and Apply** 会验证设置、写入 `/etc/steamos-wled.conf` 并重启桥接服务；
+窗口也会显示当前服务状态。
+
+管理器默认根据桌面语言选择中文或英文；语言选择器可以切换并保存当前桌面用户
+的语言偏好。在已安装兼容启动器的非 SteamOS 系统上，还可以切换 Steam 桌面
+登录时的自动启动。SteamOS 不使用此兼容启动器或该自启动选项。启用自启动时，
+会打开普通 Steam 主窗口，而不是静默启动到托盘。
+
+**Uninstall（卸载）** 按钮会先请求确认，再调用与 `sudo ./uninstall.sh` 相同的
+特权卸载器。管理操作由内置 helper 通过 `pkexec` 执行。SteamOS 保存配置时会
+临时解除根文件系统只读状态，并在完成后恢复原状态。
+存在安装清单时，管理器会按清单恢复；没有清单的旧版安装默认保留
+`/etc/steamos-wled.conf`。图形界面不提供命令行的 `--remove-config` 选项。
 
 使用 `--output-mode usb` 或 `--output-mode both` 可启用 USB 串口输出。
 所有选项见 `sudo ./install.sh --help`。
 支持的波特率为 115200、230400、460800、500000、576000、921600、
 1000000 和 1500000；控制器固件也必须支持所选速率。
 
-当使用 `--output-mode both` 时，WLED 和 USB 输出互相独立：任一设备无法
-连接时，只有该路停止输出，另一条仍继续工作，服务不会退出。USB 设备会
-按需打开，并每 5 秒重试；重新插入后可自动恢复。可在日志中查找
-`USB serial device ... unavailable` 或 `Disabling ... LED output`。
-不同输出由独立线程发送，某一路阻塞不会拖慢另一路。
+当使用 `--output-mode both` 时，每路输出使用独立线程；一路阻塞或发生错误
+不会阻止另一路工作，也不会让服务退出。USB 设备会按需打开，并每 5 秒重试；
+重新插入后可自动恢复。可在日志中查找
+`USB serial device ... unavailable`。WLED 使用 UDP DNRGB，不会确认远端
+设备是否收到数据；本地发送错误会被记录，但不会阻塞 USB。每个 worker 只保留
+最新的待发送帧。
 
 ### 卸载
 
@@ -291,6 +322,7 @@ sudo ./uninstall.sh
 SteamOS 兼容功能使用 `LD_PRELOAD` shim；**不会改写系统的
 `/etc/os-release`**。兼容启动器只对 Steam 应用 shim，以呈现 SteamOS 身份；文件位于
 `/opt/steamos-wled/spoof`。
+安装器目前只构建和安装 64 位 shim；仓库中的 32 位 shim 源码尚未构建或部署。
 
 ## 手动构建内核模块
 
@@ -370,7 +402,8 @@ python3 bridge/steamos_wled_bridge.py --wled 192.168.1.50
 ```
 
 除 Python 3 标准库外不需要额外依赖。使用 `--debug` 输出详细日志；
-使用 `--device` 或 `--port` 可指定非默认路径/端口。按 Ctrl+C 可正常退出，
+使用 `--device` 可指定非默认设备路径，`--port` 可指定 WLED UDP 端口。
+按 Ctrl+C 可正常退出，
 退出前会关闭灯带。
 
 ### 单元测试
@@ -379,9 +412,23 @@ python3 bridge/steamos_wled_bridge.py --wled 192.168.1.50
 cd bridge && python3 -m unittest -v
 ```
 
-测试纯逻辑，包括 `linear_from_delay()`、`apply_gamma()`、
-`dial_response()`、`remap_rgb()` 和 `FrameStats` 的速率/灯条/边缘计算，
-不涉及线程、套接字或内核模块。
+Bridge 测试覆盖帧解析与合并、颜色映射、灯效渲染器帧计算、帧统计、输出
+fanout 隔离，以及 USB 串口编码/重连（包括伪终端测试）。这些测试不会加载
+内核模块，也不会在真实硬件上运行完整的阻塞式桥接服务。
+
+在仓库根目录运行管理器测试：
+
+```sh
+python3 -m unittest manager.test_admin_helper manager.test_i18n
+```
+
+覆盖设置校验、语言、自动启动、SteamOS 只读状态及配置回滚。Shell 测试为：
+
+```sh
+bash tests/test_installer_platform.sh
+bash tests/test_installer_settings.sh
+bash tests/test_kernel_build_layout.sh
+```
 
 ### 尚无真实 LED 时的测试
 
@@ -424,13 +471,17 @@ Python 程序不会热更新。更新桥接程序代码后，需要真正重启�
 否则旧进程会继续执行旧代码，而且不会提示版本过期。
 
 **原始帧流：** 若要确认 Steam 有没有写入数据，可绕过桥接程序直接读取设备。
-misc 设备只允许一个读取者，因此先停止服务：
+misc 设备只允许一个读取者，因此先停止服务。`tools/led_watch.py` 是源码仓库
+中的诊断工具，安装器不会把它安装到系统目录；请在克隆的项目目录中运行：
 
 ```sh
 sudo systemctl stop steamos-wled
 python3 tools/led_watch.py            # 可加 --raw 输出每帧，--duration 30 限制时长
 sudo systemctl start steamos-wled
 ```
+
+如果只安装了 `/opt/steamos-wled` 而没有保留源码仓库，就不能直接运行上面的
+相对路径命令；需要重新克隆项目或从项目源码运行该工具。
 
 它会输出帧速率、灯条状态，并在效果或参数改变时记录一行，便于区分
 “Steam 没有写入”和“桥接程序没有转发”。

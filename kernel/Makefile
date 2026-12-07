@@ -34,8 +34,9 @@ clean:
 	fi
 
 # Convenience targets for local testing.
-# num_leds defaults to 18 (see steamos_wled.c); override with e.g.
-#   make load NUM_LEDS=24
+# The Steam light bar has 17 logical LEDs, which the bridge requires.
+# Override NUM_LEDS only for module-only testing, not as the physical strip length.
+#   make load NUM_LEDS=17
 NUM_LEDS ?= 17
 
 load: all

@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 An adaptation of Valve's Steam Machine LED strip kernel driver
 (`drivers/leds/rgb/leds-valve.c` in `evlaV/linux-integration`) for
-driving a DIY replica strip of arbitrary length via WLED. This is a
+driving a DIY replica strip of 1-256 LEDs via WLED or USB. This is a
 derivative work, not an independent reimplementation - see "License
 and attribution" below before assuming otherwise.
 
@@ -29,7 +29,8 @@ steamos-wled/
 │   └── settings.sh              # installer validation and safe config writer
 ├── tests/
 │   ├── test_installer_platform.sh
-│   └── test_installer_settings.sh
+│   ├── test_installer_settings.sh
+│   └── test_kernel_build_layout.sh
 ├── bridge/
 │   ├── steamos_wled_bridge.py
 │   ├── output.py               # fanout, one worker thread per output leg
@@ -40,7 +41,8 @@ steamos-wled/
 │   └── test_usb_serial.py
 ├── spoof/
 │   ├── os-release              # SteamOS identity presented via LD_PRELOAD
-│   └── steamos-os-release.c
+│   ├── steamos-os-release.c    # built and installed by install.sh
+│   └── steamos-os-release32.c  # source only; not currently built or installed
 └── tools/
     └── led_watch.py            # diagnostic: print the raw frame stream
 ```
@@ -125,7 +127,9 @@ every `read()` on `/dev/steamos_wled` returns one full frame: an
 8-byte header (enabled, effect_index, delay, breath_offset,
 breath_level, patrol_num, color_shift, brightness_scale) + a 2-byte
 LE `num_leds`, followed by `num_leds * 3` bytes of R,G,B - the current
-per-LED colors (only meaningful in "manual" mode; see below).
+per-LED colors. `manual` and `normal` pass these colors through directly;
+`breath` and `patrol` use them as per-LED base colors, while `rainbow`
+generates its own colors (see below).
 
 `num_leds` is also independently readable from
 `/sys/module/steamos_wled/parameters/num_leds`, which is how
@@ -236,6 +240,31 @@ So when the strip shows no progress while downloading, the question is
 "is Steam writing frames at all" - answered by the frame summary line or
 by `tools/led_watch.py`, both covered under Debugging below.
 
+### Light bar vs. indicator LED: why 17, not 18
+
+The Steam Machine has a 17-pixel **light bar** and a separate, color
+**indicator LED** at the power-button position. Valve's
+[Steam Machine LED reference](https://help.steampowered.com/en/faqs/view/6945-03B8-1EC9-0237)
+documents them separately: for example, the light bar is off while the
+indicator pulses white after AC power is connected, and the indicator
+can be white or blue during normal states and red during errors. Its
+behavior is controlled independently of the customizable light bar.
+
+The upstream `leds-valve.c` driver confirms the distinction:
+`VALVE_NUM_LEDS` is 17, and it registers only `valve-leds[0..16]`.
+The driver also defines a separate `VALVE_PORT_BRIGHTNESS_PWRBTN`
+register and `VALVE_BRIGHTNESS_CTRL_PWRBTN_BIT`, but does not write
+either one. Those definitions are not an implemented control interface
+for this project.
+
+In other words, 18 describes the two kinds of lights together, not 18
+addressable light-bar pixels. This project exposes and drives the 17
+logical light-bar LEDs only. The indicator LED's control protocol is
+not known from the available public driver interface, so this project
+does not attempt to control it. The repository history reflects the
+distinction: the first revision used 18, and a later revision changed
+the default to 17 after comparison with the upstream driver.
+
 ## One-click installation
 
 Run the installer as root on SteamOS 3.x, Bazzite (or another rpm-ostree
@@ -328,8 +357,8 @@ Native Steam at `/usr/bin/steam` is required for the compatibility
 launcher; Flatpak Steam runs in a sandbox that cannot access the kernel
 device.
 
-Without command-line options, the installer is interactive and displays
-editable defaults for:
+When run in an interactive terminal without corresponding command-line
+options, the installer displays editable defaults for:
 
 - output mode (`wled`, `usb`, or `both`)
 - WLED IP address and UDP port
@@ -338,7 +367,8 @@ editable defaults for:
 
 Press Enter to accept a displayed default. Command-line options override
 the corresponding prompt. Use `--no-prompt` for unattended/scripted
-installation. For example:
+installation; in that mode, provide all required settings as options.
+For example:
 
 ```sh
 sudo ./install.sh --no-prompt \
@@ -367,16 +397,30 @@ launcher and autostart. The installer disables the previous
 `steamos-led-wled` and `leds-valve-shim` services when present to prevent
 duplicate Valve LED devices.
 
-On Desktop Mode, open **SteamOS WLED Settings** from the desktop application
-menu to edit the output settings. **Save and Apply** validates the values,
-updates the configuration, and restarts the service. On non-SteamOS systems,
-the manager also lets you toggle Steam's desktop-login autostart. On
-SteamOS, it temporarily unlocks the read-only root filesystem while saving
-and restores its previous state afterward. The manager selects Chinese or
-English from the desktop language by default; use the language selector to
-override it. Your choice is saved for the current desktop user. When Steam
-autostart is enabled on other distributions, it opens the regular Steam
-window at desktop login rather than starting silently in the tray.
+### Desktop configuration manager
+
+Open **SteamOS WLED Settings** from the desktop application menu. The
+manager lets you configure the output mode, WLED host/port, physical
+LED count, and USB device/baud/protocol. **Save and Apply** validates
+the settings, writes `/etc/steamos-wled.conf`, and restarts the bridge
+service; the window also displays the current service state.
+
+The manager selects Chinese or English from the desktop language by
+default; the language selector changes and saves the preference for the
+current desktop user. On non-SteamOS systems with the compatibility
+launcher installed, it also lets you enable or disable Steam's desktop
+login autostart. SteamOS does not use this launcher or autostart option.
+When enabled, autostart opens the regular Steam window rather than
+starting silently in the tray.
+
+The **Uninstall** button asks for confirmation, then invokes the same
+privileged uninstaller as `sudo ./uninstall.sh`. Administrative changes
+are performed by the bundled helper through `pkexec`. On SteamOS, saving
+settings temporarily makes the root filesystem writable and restores its
+previous state afterward. The manager uses the install manifest's normal
+restore behavior when one is present; older installations without a
+manifest keep `/etc/steamos-wled.conf` by default. The command-line
+`--remove-config` option is not exposed in the GUI.
 
 The installer builds and loads `steamos_wled`, installs the udev rule,
 service, and bridge. Use `--output-mode usb` or `--output-mode both` for
@@ -385,15 +429,14 @@ Supported serial rates are 115200, 230400, 460800, 500000, 576000,
 921600, 1000000, and 1500000 baud; the controller
 firmware must support the selected rate.
 
-With `--output-mode both` the two legs are independent: if the WLED
-device is unreachable, or the USB adapter is missing/unplugged, only that
-leg stops receiving frames - the other one keeps working and the service
-stays up. The USB leg is opened lazily and retried every 5 seconds, so
-it recovers by itself once the adapter is plugged back in; look for
-`USB serial device ... unavailable` or `Disabling ... LED output`
-warnings in the journal. Frames are also delivered per leg on separate
-worker threads (newest frame wins), so a stalled leg cannot slow the
-other one down.
+With `--output-mode both`, each output has an independent worker thread
+and a stalled or failing leg does not block the other or stop the
+service. USB is opened lazily and retried every 5 seconds, so it can
+recover after the adapter is reconnected; look for
+`USB serial device ... unavailable` warnings in the journal. WLED uses
+UDP DNRGB, which does not confirm whether the remote device received a
+packet; local send errors are reported without blocking USB. Each worker
+keeps only the newest pending frame.
 
 To remove the installation:
 
@@ -419,6 +462,8 @@ polkit, and kernel headers installed.
 The SteamOS compatibility path is provided by an `LD_PRELOAD` shim:
 `/etc/os-release` is never rewritten. The shim is applied to Steam by its
 compatibility launcher and is installed in `/opt/steamos-wled/spoof`.
+The installer currently builds and installs the 64-bit shim only; the
+repository's 32-bit shim source is not built or deployed.
 
 Standard out-of-tree kbuild module:
 
@@ -504,8 +549,9 @@ transition, so the installer intentionally keeps the broader access for now.
 python3 bridge/steamos_wled_bridge.py --wled 192.168.1.50
 ```
 
-No dependencies beyond the Python 3 standard library. `--debug` for
-verbose logging, `--device`/`--port` if you need non-default paths.
+No dependencies beyond the Python 3 standard library. Use `--debug` for
+verbose logging, `--device` for a non-default device path, and `--port`
+for a non-default WLED UDP port.
 Ctrl+C exits cleanly and blanks the strip on the way out.
 
 ### Unit tests
@@ -514,16 +560,23 @@ Ctrl+C exits cleanly and blanks the strip on the way out.
 cd bridge && python3 -m unittest -v
 ```
 
-Covers only the pure logic (`linear_from_delay()`, `apply_gamma()`,
-`dial_response()`, `remap_rgb()`, and `FrameStats`' rate/bar/edge
-accounting) - no threads, sockets, or kernel module involved.
-Deliberately narrow scope: those functions are where the real bugs found
-while testing against actual hardware/Steam lived (a falsy-zero fallback
-silently replacing `brightness_scale=0` with full brightness, gamma
-applied in the wrong direction for a dial vs. a shape, an envelope curve
-steep at the wrong end). The renderer classes and `run()` loop aren't
-covered - meaningfully testing those would need real or simulated
-hardware either way, for much less payoff.
+The bridge suite covers frame parsing/coalescing, color remapping,
+effect-renderer frame calculations, frame statistics, output fanout
+isolation, and USB serial encoding/reconnect behavior (including a
+pseudo-terminal test). These tests do not load a kernel module or
+exercise the full blocking bridge service against physical hardware.
+
+From the repository root, the manager tests can be run with:
+
+```sh
+python3 -m unittest manager.test_admin_helper manager.test_i18n
+```
+
+They cover settings validation, localization, autostart handling,
+SteamOS read-only mode, and configuration rollback. The shell checks
+are `bash tests/test_installer_platform.sh`,
+`bash tests/test_installer_settings.sh`, and
+`bash tests/test_kernel_build_layout.sh`.
 
 ## Testing without real LEDs yet
 
@@ -569,14 +622,16 @@ is logged at info while frames arrive at animation speed and on the two
 transitions between "animating" and "settled"; slower updates are logged
 at debug only, so a strip that was set once costs a single line. With
 `--debug`, every frame also dumps its full header and a compact hex
-RGBA dump (`rrggbb` per LED). Since Python doesn't hot-reload, remember
+RGB dump (`rrggbb` per LED). Since Python doesn't hot-reload, remember
 to actually restart the bridge process after pulling in changes to it -
 a stale running process will silently keep executing the old code with
 no indication anything's outdated.
 
 **Raw frame stream:** when the question is whether Steam writes
 anything at all, skip the bridge and watch the device directly. The misc
-device has a single reader, so stop the service first:
+device has a single reader, so stop the service first. `tools/led_watch.py`
+is a source-tree diagnostic, not installed by the installer; run it from
+the cloned repository:
 
 ```sh
 sudo systemctl stop steamos-wled
@@ -584,9 +639,11 @@ python3 tools/led_watch.py            # add --raw for every frame, --duration 30
 sudo systemctl start steamos-wled
 ```
 
-It prints the same frame rate and bar, plus a line whenever the effect
-or its parameters change, which makes a download's per-LED paint obvious
-and tells "Steam is not writing" apart from "the bridge dropped it".
+Run the Python command from the cloned repository; the installer does
+not copy `tools/led_watch.py` into `/opt`. It prints the same frame rate
+and bar, plus a line whenever the effect or its parameters change, which
+makes a download's per-LED paint obvious and tells "Steam is not writing"
+apart from "the bridge dropped it".
 
 
 **Kernel module:** every write path (`enabled`, `effect`, the generic
