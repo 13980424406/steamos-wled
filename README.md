@@ -4,47 +4,58 @@ English | [简体中文](README.zh-CN.md)
 
 An adaptation of Valve's Steam Machine LED strip kernel driver
 (`drivers/leds/rgb/leds-valve.c` in `evlaV/linux-integration`) for
-driving a DIY replica strip of 1-256 LEDs via WLED or USB. This is a
-derivative work, not an independent reimplementation - see "License
-and attribution" below before assuming otherwise.
+driving a DIY replica strip of 1-256 LEDs via WLED, USB, or both. This is a
+derivative work, not an independent reimplementation; see "License and
+attribution" below.
+
+## Quick start
+
+From the cloned repository, run the installer without options to configure
+the installation interactively:
+
+```sh
+sudo ./install.sh
+```
+
+In an interactive terminal, it asks for settings in this order:
+
+1. Output mode (`wled`, `usb`, or `both`).
+2. WLED address and port, when the selected mode uses WLED.
+3. USB device, baud rate, and protocol, when the selected mode uses USB.
+4. Physical LED count.
+5. Steam desktop autostart on non-SteamOS systems.
+
+Press Enter at a prompt to accept its displayed default. The install flow
+has been tested successfully on Bazzite, CachyOS, and Nobara.
+
+> **Permissions:** the installed udev rule currently allows all local
+> users to write LED controls. See [Permissions](#permissions-root-only-by-default)
+> before installing on a shared system.
+
+## On this page
+
+- [Quick start](#quick-start)
+- [Repository layout](#repository-layout)
+- [Architecture and behavior](#architecture)
+- [Installation and configuration](#one-click-installation)
+- [Verification](#verification)
+- [Build the kernel module](#manual-kernel-module-build)
+- [Run, test, and debug the bridge](#running-the-bridge-and-tests)
+- [Technical notes](#technical-notes)
+- [License](#license-and-attribution)
+
+## Repository layout
 
 ```
 steamos-wled/
-├── install.sh                  # one-click installer
-├── uninstall.sh
-├── load-module.sh              # build-if-needed + insmod at service start
-├── steamos-wled.service
-├── kernel/
-│   ├── steamos_wled.h          # shared kernel<->userspace wire format
-│   ├── steamos_wled.c          # the kernel module itself
-│   ├── Kbuild                   # kernel module build definition
-│   ├── 99-steamos-wled.rules   # udev rule for non-root sysfs access
-│   └── Makefile
-├── manager/
-│   ├── steamos_wled_manager.py # desktop settings and uninstall GUI
-│   ├── admin_helper.py        # privileged operations via polkit
-│   └── i18n.py                # manager language selection and messages
-├── lib/
-│   ├── platform.sh             # shared distro detection and header selection
-│   └── settings.sh              # installer validation and safe config writer
-├── tests/
-│   ├── test_installer_platform.sh
-│   ├── test_installer_settings.sh
-│   └── test_kernel_build_layout.sh
-├── bridge/
-│   ├── steamos_wled_bridge.py
-│   ├── output.py               # fanout, one worker thread per output leg
-│   ├── usb_serial.py           # Adalight/JSON serial output, hot-plug safe
-│   ├── steamos-wled.conf       # config template filled in by install.sh
-│   ├── test_steamos_wled_bridge.py
-│   ├── test_output.py
-│   └── test_usb_serial.py
-├── spoof/
-│   ├── os-release              # SteamOS identity presented via LD_PRELOAD
-│   ├── steamos-os-release.c    # built and installed by install.sh
-│   └── steamos-os-release32.c  # source only; not currently built or installed
-└── tools/
-    └── led_watch.py            # diagnostic: print the raw frame stream
+├── install.sh / uninstall.sh   # install and remove the project
+├── kernel/                     # virtual LED module and udev rules
+├── bridge/                     # frame bridge with WLED/USB outputs
+├── manager/                    # desktop settings and uninstall GUI
+├── lib/                        # shared installer helpers
+├── tests/                      # shell and Python tests
+├── spoof/                      # SteamOS identity shim
+└── tools/                      # frame-stream diagnostics
 ```
 
 ## License and attribution
@@ -60,6 +71,9 @@ adapted directly from:
 > Author: Robert Beckett \<bob.beckett@collabora.com\>
 > https://github.com/evlaV/linux-integration (GPL-2.0+)
 
+The repository's license and third-party notices are collected in
+[LICENSE](LICENSE).
+
 What's actually original is the userspace-backed part: the in-memory frame
 buffer, the misc character device, the wire format, and `steamos_wled_bridge.py`,
 none of which has a real-hardware equivalent to derive from, since the real
@@ -68,14 +82,15 @@ driver talks to an EC over I/O ports instead.
 ## Architecture
 
 ```
- sysfs (led-class-multicolor)          /dev/steamos_wled           WLED device
- /sys/class/leds/valve-leds[0..N]      (misc char device)          (ESP32, DNRGB
-       ↑ effect, delay, patrol_num,          ↓ blocking read()       UDP :21324)
-       breath_*, color_shift,          steamos_wled_bridge.py  ─────────────────→
-       brightness_scale, enabled       (userspace, this repo)
-              ↑
-    kernel module (this repo)
-    steamos_wled.c
+sysfs LED controls
+      │ writes
+      ▼
+kernel module ──frame──> /dev/steamos_wled
+                               │ read()
+                               ▼
+                         bridge process
+                           ├── UDP DNRGB ──> WLED
+                           └── USB serial ─> controller
 ```
 
 Note the two different names in play: the LED classdevs are named
@@ -92,13 +107,12 @@ hard requirement for Steam's own UI to touch this at all.** Confirmed:
 the Steam client gates a large surface of OS-specific functionality,
 this included, behind `Plat_IsSteamOS()` - which just checks
 `/etc/os-release`'s `ID=` field, not any DMI/hardware identity. On
-non-SteamOS hardware (Bazzite, in testing), Steam's Customization UI
+non-SteamOS hardware (Bazzite, tested), Steam's Customization UI
 never writes to `valve-leds[N]` at all, no matter how correct the
-naming/permissions are - but temporarily presenting as SteamOS (see
-"Confirmed against the real Steam client" below for exactly how) makes
-it work fully: effect selection, per-LED color control, all of it. The
-classdev naming match is free and safe to keep regardless, but on its
-own it is NOT sufficient for Settings-UI-level compatibility - the
+naming/permissions are. Presenting SteamOS identity to Steam through
+the project compatibility launcher enables effect selection and per-LED
+color control. The classdev naming match is free and safe to keep, but on
+its own it is NOT sufficient for Settings-UI-level compatibility - the
 `Plat_IsSteamOS()` gate has to pass first.
 
 The kernel module's only job is to *present the interface* (the
@@ -267,77 +281,49 @@ the default to 17 after comparison with the upstream driver.
 
 ## One-click installation
 
+### Run the installer
+
 Run the installer as root on SteamOS 3.x, Bazzite (or another rpm-ostree
 Fedora image), Nobara, or CachyOS:
+
+For the no-options interactive command and its prompt sequence, see
+[Quick start](#quick-start). You can also provide settings as command-line
+options:
 
 ```sh
 sudo ./install.sh --wled 192.168.1.50 --num-leds 8
 ```
 
+### Platform setup
+
 The installer detects the distribution and prepares the kernel build
-environment before asking configuration questions:
+environment before prompting for settings:
 
-| Distribution | What the installer does |
-| --- | --- |
-| **SteamOS** | Temporarily disables `steamos-readonly`, installs `base-devel`, the matching `linux-neptune-*-headers`, Tkinter, and polkit, then re-enables the read-only rootfs on exit. The Steam compatibility launcher is skipped because Steam already sees `ID=steamos`. |
-| **Bazzite / rpm-ostree** | Layers only the missing `kernel-devel`, `gcc`, `make`, Python/Tkinter, and polkit packages with `rpm-ostree`. If another system transaction is active or packages need layering, wait for the transaction to finish or reboot as requested, then run the same command again. |
-| **CachyOS / Arch** | Finds the package that owns the running kernel (`linux-cachyos`, `linux-cachyos-lts`, ...) and installs its matching `*-headers` package, `base-devel`, Tkinter, and polkit. If the running kernel was built with Clang, it detects that from the kernel configuration and uses/installs Clang and LLVM for the module build. |
-| **Nobara / Fedora** | Installs `kernel-devel-uname-r == $(uname -r)`, falling back to the default `kernel-devel`, plus `gcc`, `make`, Python/Tkinter, and polkit. |
+- **SteamOS:** Temporarily unlocks the root filesystem and installs
+  `base-devel`, matching `linux-neptune-*-headers`, Tkinter, and polkit.
+  SteamOS already reports `ID=steamos`, so the compatibility launcher is skipped.
+- **Bazzite / rpm-ostree:** Layers missing build and GUI dependencies with
+  `rpm-ostree`. If layering requires a reboot or another system transaction
+  is active, follow the installer message and rerun the command afterward.
+- **CachyOS / Arch:** Finds the package owning the running kernel and installs
+  matching headers, `base-devel`, Tkinter, and polkit. It also detects whether
+  a Clang-built kernel requires Clang/LLVM for the module.
+- **Nobara / Fedora:** Installs matching `kernel-devel-uname-r` when available,
+  otherwise the default `kernel-devel`, plus build and GUI dependencies.
 
-`--num-leds` is the physical output strip length. Steam always sees 17
-logical Valve LEDs; the bridge remaps those 17 source LEDs to the configured
-physical count.
+### Validation status
 
-### Automated compatibility checks
+- **Installer flow:** Tested successfully on Bazzite, CachyOS, and Nobara.
+- **Steam UI to real WLED:** Confirmed end-to-end on Bazzite.
+- **Other kernel, Secure Boot, serial-controller, and hardware combinations:**
+  Validate on the target system; CI does not cover every combination.
 
-The [compatibility workflow](.github/workflows/compatibility.yml) runs the
-Python tests and shell checks, exercises the SteamOS/Bazzite/Nobara/CachyOS
-detection branches, and tests SteamOS/CachyOS kernel-header selection with
-a mocked `pacman`. Shell tests cover installer input validation and verify
-that kernel build outputs stay under `kernel/.build/` and are removed by
-`make clean`. The Ubuntu job installs Tkinter before running manager tests.
-The workflow also installs the manager's build/runtime packages in Fedora
-and Arch containers, validating package names and Tkinter/polkit availability
-without installing those operating systems on your machine. Pushes from any
-developer operating system run on GitHub-hosted runners; the push machine's
-distribution does not affect the test environment.
+### Physical LED count
 
-These checks do not load a kernel module or fully reproduce each system's
-booted kernel, Secure Boot, systemd, or Steam session. Those still require
-testing on a matching machine or disposable VM; the CI checks catch common
-installer and package regressions earlier, but are not a guarantee of
-complete hardware compatibility.
+`--num-leds` is the physical output strip length. Steam always sees 17 logical
+Valve LEDs; the bridge remaps those 17 source LEDs to the configured count.
 
-### Manual hardware acceptance
-
-After installation on a matching system, check the service and logical LED
-interface:
-
-```sh
-systemctl --no-pager status steamos-wled.service
-cat /sys/module/steamos_wled/parameters/num_leds
-ls /sys/class/leds/valve-leds0
-journalctl -u steamos-wled.service -b
-```
-
-The module should expose 17 logical LEDs, while the configured output count
-may differ. Start Steam through the installed compatibility launcher on
-non-SteamOS distributions, try solid color, breath, rainbow, patrol, and off,
-and verify the physical strip follows. For USB or dual output, unplug and
-reconnect the serial adapter and confirm the USB leg recovers without
-interrupting WLED. To tell whether Steam is publishing frames, stop the
-bridge before opening its single-reader diagnostic device:
-
-```sh
-sudo systemctl stop steamos-wled.service
-python3 tools/led_watch.py --duration 30
-sudo systemctl start steamos-wled.service
-```
-
-With Secure Boot enabled, also verify that the module is signed by an
-enrolled key. Repeat the checks after a kernel update to confirm that the
-service rebuilds against matching headers. These are manual hardware checks;
-the CI workflow does not load the module or emulate a Steam session.
+### Kernel updates and Secure Boot
 
 The module is always built in `/opt/steamos-wled/kernel` and loaded with
 `insmod`; nothing is written to `/lib/modules`. On immutable systems this
@@ -353,22 +339,10 @@ firmware trusts. The installer signs it with the Fedora `akmods` key when
 `/etc/pki/akmods` is present (Nobara and some Bazzite setups); otherwise
 sign it with your own enrolled key or disable Secure Boot.
 
-Native Steam at `/usr/bin/steam` is required for the compatibility
-launcher; Flatpak Steam runs in a sandbox that cannot access the kernel
-device.
+### Unattended installation
 
-When run in an interactive terminal without corresponding command-line
-options, the installer displays editable defaults for:
-
-- output mode (`wled`, `usb`, or `both`)
-- WLED IP address and UDP port
-- USB serial device, baud rate, and protocol
-- physical output LED count
-
-Press Enter to accept a displayed default. Command-line options override
-the corresponding prompt. Use `--no-prompt` for unattended/scripted
-installation; in that mode, provide all required settings as options.
-For example:
+For unattended/scripted installation, use `--no-prompt` and provide all
+required settings as options. For example:
 
 ```sh
 sudo ./install.sh --no-prompt \
@@ -378,6 +352,14 @@ sudo ./install.sh --no-prompt \
   --usb-baud 115200 \
   --num-leds 64
 ```
+
+### Steam compatibility and startup
+
+Native Steam at `/usr/bin/steam` is required for the compatibility
+launcher; Flatpak Steam runs in a sandbox that cannot access the kernel
+device. The launcher applies the `LD_PRELOAD` shim from
+`/opt/steamos-wled/spoof` only to Steam and never rewrites
+`/etc/os-release`. The installer currently deploys the 64-bit shim only.
 
 The installer enables and starts the LED bridge service immediately.
 On Bazzite, Nobara, and CachyOS it installs
@@ -422,6 +404,8 @@ restore behavior when one is present; older installations without a
 manifest keep `/etc/steamos-wled.conf` by default. The command-line
 `--remove-config` option is not exposed in the GUI.
 
+### Output modes and serial settings
+
 The installer builds and loads `steamos_wled`, installs the udev rule,
 service, and bridge. Use `--output-mode usb` or `--output-mode both` for
 USB serial output. Run `sudo ./install.sh --help` for all options.
@@ -438,7 +422,7 @@ UDP DNRGB, which does not confirm whether the remote device received a
 packet; local send errors are reported without blocking USB. Each worker
 keeps only the newest pending frame.
 
-To remove the installation:
+### Uninstall
 
 ```sh
 sudo ./uninstall.sh
@@ -459,11 +443,54 @@ delete it.
 Uninstallation deliberately leaves system build tools, Python/Tkinter,
 polkit, and kernel headers installed.
 
-The SteamOS compatibility path is provided by an `LD_PRELOAD` shim:
-`/etc/os-release` is never rewritten. The shim is applied to Steam by its
-compatibility launcher and is installed in `/opt/steamos-wled/spoof`.
-The installer currently builds and installs the 64-bit shim only; the
-repository's 32-bit shim source is not built or deployed.
+## Verification
+
+### Automated compatibility checks
+
+The [compatibility workflow](.github/workflows/compatibility.yml) checks:
+
+- Python tests and shell tests for installer inputs and kernel build layout.
+- SteamOS, Bazzite, Nobara, and CachyOS detection; SteamOS/CachyOS header
+  selection is also checked with a mocked `pacman`.
+- Manager dependencies in Ubuntu, Fedora, and Arch CI environments.
+
+CI runs on GitHub-hosted runners and does not depend on the developer's OS.
+It does not load a kernel module or reproduce every booted kernel, Secure
+Boot configuration, systemd setup, or Steam session. Validate those on the
+target system.
+
+### Manual hardware acceptance
+
+1. Check the service and logical LED interface:
+
+   ```sh
+   systemctl --no-pager status steamos-wled.service
+   cat /sys/module/steamos_wled/parameters/num_leds
+   ls /sys/class/leds/valve-leds0
+   journalctl -u steamos-wled.service -b
+   ```
+
+2. Confirm that the module exposes 17 logical LEDs. The physical output
+   count may differ. On non-SteamOS, launch Steam through the compatibility
+   launcher and test solid color, breath, rainbow, patrol, and off.
+
+3. For USB or dual output, unplug and reconnect the serial adapter; confirm
+   USB recovers without interrupting WLED.
+
+4. To check whether Steam is publishing frames, stop the bridge before
+   opening its single-reader diagnostic device:
+
+   ```sh
+   sudo systemctl stop steamos-wled.service
+   python3 tools/led_watch.py --duration 30
+   sudo systemctl start steamos-wled.service
+   ```
+
+5. With Secure Boot enabled, verify that the module is signed by an enrolled
+   key. Repeat after a kernel update to confirm the service rebuilds against
+   matching headers.
+
+## Manual kernel module build
 
 Standard out-of-tree kbuild module:
 
@@ -543,7 +570,7 @@ all local users can write the LED controls. Restricting this to the active
 desktop user would require a managed group or ACL and a login/session
 transition, so the installer intentionally keeps the broader access for now.
 
-## Running the bridge
+## Running the bridge and tests
 
 ```sh
 python3 bridge/steamos_wled_bridge.py --wled 192.168.1.50
@@ -684,182 +711,10 @@ unit, and prefer keeping the connection details in
 `--wled ""` now falls back to the config file, but a flag with no value
 at all still cannot be recovered.
 
-## Confirmed against the real Steam client (steamui.so strings)
+## Technical notes
 
-Everything above was reverse-engineered from the kernel side only
-(`leds-valve.c`), with no independent confirmation of what actually
-consumes that interface. A strings dump of `steamui.so` (from the
-bootstrap Steam archive) around a `valve-leds` hit settled several
-open questions and corrected one bug.
-
-**The architecture differs from the initial assumption.** LED control
-isn't in `steamos-manager` - its D-Bus interface has nothing
-LED-related. It's native to the Steam client itself: a
-`CLEDController` / `CLEDDeviceSysfs` pair in `steamui.so` (source:
-`steamUI/ledcontroller.cpp` per embedded debug paths), exposing a
-`LEDManager` RPC surface to the client's own WebUI layer -
-`LEDManager.GetState`, `SetEnabled`, `SetColor`, `SetSpeed`,
-`SetEffect`, `SetBrightness`, `NotifyStateChanged`. So "exposed to
-SteamOS as a device" was right, but the thing doing the exposing is
-the Steam client binary, not a system daemon.
-
-**Path handling confirmed exactly.** The client hardcodes exactly two
-known LED devices by sysfs path prefix:
-```
-#LED_JoystickRing   /sys/class/leds/go_s:rgb:joystick_rings
-#LED_FrontBar       /sys/class/leds/valve-leds
-```
-(plus a generic `/sys/class/leds/*` glob for enumeration - see the
-`-led-enumerate-sysfs-all` launch option below). `valve-leds` + the
-`%s[%d]` format string is an exact match to what `steamos_wled.c`
-already registers. `multi_intensity` shows up verbatim too. No
-`sys_vendor`/`product_name`/`Fremont`/`F7F`/DMI strings appear
-anywhere near this - not conclusive on its own, but a real point in
-favor of "the client just checks the path, no separate hardware gate."
-
-**The user-facing effect names aren't quite the kernel enum.** The UI
-layer references `patrol`, `breathe`, `rainbow`, `solid` - noticeably
-not identical to `leds-valve.c`'s sysfs enum (`patrol`, `breath`,
-`factory`, `normal`, `off`, `rainbow`, `demo`, `manual`). Note `breathe`
-(UI) vs. `breath` (kernel enum) specifically.
-Most likely explanation: `steamui.so`'s Settings panel shows a curated,
-prettier subset of user-facing labels, translated internally to the
-lowercase kernel-enum values before they ever get written to the
-`effect` sysfs file - `factory`/`off`/`demo` are plausibly
-internal/OEM-only states never exposed as UI buttons at all. This
-requires no change to `steamos_wled.c`, which just accepts whatever
-gets written to `effect` against the real kernel-side name list,
-unaffected by whatever the UI chooses to call things.
-
-**Two hidden Steam launch options, straight from the strings table -
-now tested, with a conclusive negative result:**
-```
--testled                   Create a test LED device
--led-enumerate-sysfs-all   Enumerate all sysfs LED devices
-```
-Passing both (plus `SteamDeck=1` to spoof Deck identity) makes "Test
-LED" and "Test LED Multi" entries appear under Big Picture's
-Customization menu. But:
-
-- Those entries **only appear when `-testled` is present.** Dropping
-  it - even with `-led-enumerate-sysfs-all` and `SteamDeck=1` still
-  set - makes them vanish entirely. `-led-enumerate-sysfs-all` alone
-  does not surface `valve-leds[N]` as a controllable entry anywhere in
-  the UI.
-- Pressing "Test LED Multi" produces **zero writes** to any
-  `valve-leds[0]` sysfs attribute. Confirmed conclusively via kernel
-  dynamic debug (`dev_dbg()` tracing added to every write path -
-  `enabled`, `effect`, the generic byte fields, and per-LED
-  `brightness_set`) staying completely silent through the button
-  press, with correct sysfs permissions already in place (see
-  "Permissions" above) - so this isn't a permissions or polling-window
-  artifact.
-
-**`-testled`'s "Test LED"/"Test LED Multi" entries are synthetic,
-in-memory test stubs**, not a real enumeration of `/sys/class/leds/*` -
-"Create a test LED device" in the strings table turns out to be
-literal. Pressing them never touches `valve-leds[N]` at all, confirmed
-via kernel dynamic debug (`dev_dbg()` tracing on every write path)
-staying completely silent through the button press.
-
-This left the real DMI-check question from the Architecture section
-still open, though - so what actually gates whether Steam's real
-Customization panel will list and write to a real LED device? Another
-`steamui.so` strings pass, this time grepping broadly rather than just
-around `valve-leds`, found the answer: **`Plat_IsSteamOS()`** (plus
-siblings `Plat_IsSteamOSGameMode`, `Plat_IsGamescope`,
-`Plat_IsSteamOSManagementEnabled`), gating a huge surface of
-SteamOS-exclusive functionality - not just LEDs. This is *not* a DMI
-check; it's almost certainly just `/etc/os-release`'s `ID=` field.
-
-**Tested by temporarily bind-mounting a modified `/etc/os-release`** -
-not editing the real file, so nothing needed restoring afterward
-beyond a plain `umount`:
-
-```sh
-steam -shutdown && sleep 3   # Steam may cache the value at cold start
-
-sed 's/^ID=bazzite/ID=steamos/' /etc/os-release | sudo tee /tmp/fake-os-release > /dev/null
-sudo mount --bind /tmp/fake-os-release /etc/os-release
-
-# ... test here ...
-
-sudo umount /etc/os-release   # revert - nothing was ever overwritten
-steam -shutdown                # restart again so it re-reads the real value
-```
-
-Only the `ID=` line is changed from the real file - everything else
-(hostname, version, branding fields) stays genuinely accurate, to keep
-the blast radius as small as possible while testing. Worth noting this
-is **not risk-free**: `/etc/os-release` is read by a lot more than
-Steam (`rpm-ostree`, `flatpak`, PackageKit, Bazzite's own tooling all
-key off `ID=`), so avoid running any of those while the fake file is
-mounted, and prefer a real or namespace-scoped SteamOS identity over
-leaving this mounted long-term.
-
-**Result: this fully unlocks real Steam-driven control.** SteamOS-
-themed boot/loading assets appeared immediately, and - unlike
-`-testled`'s stubs - Customization's actual effect selection and
-per-LED "Control LED strip colors individually" started genuinely
-writing to `valve-leds[N]` (confirmed via `dmesg`, and end-to-end via
-the bridge driving a real WLED strip). So: **running on genuine
-SteamOS, or presenting as it via this bind-mount trick, is a hard
-requirement for Steam's own Settings UI to drive this project's LEDs
-at all** - it's gated behind OS identity, not hardware identity as
-originally suspected. This doesn't affect the kernel module or
-`steamos_wled_bridge.py` themselves, which work identically regardless
-of `/etc/os-release` - it only affects whether *Steam's own UI* will
-bother touching the device; direct sysfs writes (manual, or scripted -
-see "Testing without real LEDs yet" above) always work no matter what
-`ID=` says.
-
-## Alternative backend considered: OpenRGB + motherboard ARGB header
-
-Before settling on ESP32 + WLED as the backend, we looked into
-skipping the microcontroller entirely by wiring the strip straight
-into a motherboard's onboard 5V ARGB header and driving it with
-[OpenRGB](https://openrgb.org) instead. Documenting the findings here
-since it's a reasonable thing to reconsider later, but isn't currently
-the recommended path.
-
-**The premise holds up:** "ARGB" is purely a PC-industry marketing
-term (Asus Aura, MSI Mystic Light, Gigabyte RGB Fusion, ASRock
-Polychrome) for the same single-wire WS2812B/WS2811-family protocol
-at 5V - a standard WS2812B strip plugs directly into a 3-pin 5V ARGB
-header, no translation needed. OpenRGB's own SDK is solid too: a
-documented, versioned binary TCP protocol (default port 6742), with
-an existing mature Python client (`openrgb-python`) - meaningfully
-lower integration risk than hand-rolling a protocol, which is what we
-had to do for WLED's DNRGB.
-
-Hardware-wise this would work: the ASUS PRIME B650M-A WIFI II has an
-"Addressable Gen 2" header (ASUS's name for exactly this).
-
-**The blocker is Linux-specific, and it's real:** per OpenRGB's own
-wiki, ASUS and ASRock motherboards put their RGB controller behind an
-SMBus interface that is *not accessible from an unmodified Linux
-kernel* - OpenRGB ships its own out-of-tree kernel patch just to
-expose the second SMBus interface (the one that actually reaches
-motherboard LEDs), and that patch isn't upstreamed into mainline Linux
-as of their current docs. Practically, that means this route would
-require:
-
-- A **second** out-of-tree kernel patch, separate from and in addition
-  to `steamos_wled.c` here, stacked on top of Valve's already-custom
-  `neptune` kernel branch - compounding the same "rebuild on every
-  SteamOS kernel update" burden discussed above, but for a patch we
-  don't own or control.
-- No guarantee of a clean result even after doing that work - there
-  are real user reports of OpenRGB/amdgpu-DM I²C issues on similar
-  current-generation AM5 boards, i.e. this corner of OpenRGB-on-Linux
-  isn't fully mature yet.
-
-**Conclusion: ESP32 + WLED stays the primary plan.** It needs exactly
-one kernel module (this repo's) and zero additional patches; WLED's
-Linux/network story is mature and doesn't depend on motherboard-vendor
-SMBus quirks at all. Worth revisiting the OpenRGB route later purely
-as a "remove the ESP32" stretch goal, not as a reliability upgrade.
-
-## License
-
-GPL-2.0-or-later. See [LICENSE](LICENSE).
+The Steam Customization UI requires SteamOS identity; the compatibility
+launcher was verified on Bazzite with real WLED output and does not modify
+the system's `/etc/os-release`. OpenRGB + motherboard ARGB was considered,
+but ESP32 + WLED remains the recommended backend because it avoids
+motherboard-specific SMBus and extra kernel-patch dependencies.

@@ -4,8 +4,44 @@
 
 本项目改编自 Valve Steam Machine 的 LED 灯带内核驱动
 （`evlaV/linux-integration` 中的 `drivers/leds/rgb/leds-valve.c`），
-用于通过 WLED 或 USB 驱动 1–256 颗 LED 的 DIY 灯带。本项目属于衍生作品，并非独立重写；
-请先阅读下文的“许可证与致谢”。
+用于通过 WLED、USB 或双路输出驱动 1–256 颗 LED 的 DIY 灯带。
+本项目属于衍生作品，并非独立重写；请先阅读下文的“许可证与致谢”。
+
+## 快速上手
+
+在克隆的项目目录中，不带选项运行安装器即可逐项配置：
+
+```sh
+sudo ./install.sh
+```
+
+在交互式终端中，安装器会按顺序询问：
+
+1. 输出方式：`wled`、`usb` 或 `both`。
+2. 若选择 WLED，询问地址和端口。
+3. 若选择 USB，询问设备、波特率和协议。
+4. 物理 LED 数量。
+5. 在非 SteamOS 系统上，询问是否启用 Steam 桌面自启动。
+
+每项都可按 Enter 接受显示的默认值。安装流程已在 Bazzite、CachyOS
+和 Nobara 上实测通过。
+
+> **权限提示：** 当前安装的 udev 规则允许本机所有用户写入 LED 控制属性。
+> 在多人共用的系统上安装前，请先阅读[默认权限](#默认权限)说明。
+
+## 本文导航
+
+- [快速上手](#快速上手)
+- [仓库结构](#仓库结构)
+- [工作原理](#工作原理)
+- [一键安装与配置](#一键安装)
+- [验证安装](#验证安装)
+- [构建内核模块](#手动构建内核模块)
+- [运行、测试与排错](#运行桥接程序)
+- [技术记录](#技术记录)
+- [许可证](#许可证与致谢)
+
+## 仓库结构
 
 ```
 steamos-wled/
@@ -34,6 +70,8 @@ steamos-wled/
 > 作者：Robert Beckett \<bob.beckett@collabora.com\>  
 > https://github.com/evlaV/linux-integration（GPL-2.0+）
 
+本仓库的正式许可证及第三方代码归属也可参阅 [LICENSE](LICENSE)。
+
 本项目原创部分主要是由用户空间提供支持的帧缓冲区、misc 字符设备、
 通信格式以及 `steamos_wled_bridge.py`。这些部分在真实硬件驱动中没有
 对应实现，因为 Valve 的驱动是通过 I/O 端口与 EC 通信。
@@ -41,14 +79,15 @@ steamos-wled/
 ## 工作原理
 
 ```
- sysfs（led-class-multicolor）       /dev/steamos_wled          WLED 设备
- /sys/class/leds/valve-leds[0..N]    （misc 字符设备）          （ESP32，DNRGB
-        ↑ effect、delay、patrol_num        ↓ 阻塞 read()          UDP :21324）
-        breath_*、color_shift         steamos_wled_bridge.py  ────────────────→
-        brightness_scale、enabled     （本仓库的用户空间程序）
-               ↑
-       本项目内核模块
-       steamos_wled.c
+sysfs LED 控制属性
+      │ 写入状态
+      ▼
+内核模块 ──帧数据──> /dev/steamos_wled
+                         │ read()
+                         ▼
+                    桥接程序
+                      ├── UDP DNRGB ──> WLED
+                      └── USB 串口 ───> 控制器
 ```
 
 这里有两个不同的设备名称：LED classdev 命名为 `valve-leds[N]`，
@@ -166,66 +205,45 @@ Steam Machine 有一条 17 颗像素的 **Light Bar（灯带）**，以及电源
 
 ## 一键安装
 
+### 启动安装器
+
 在 SteamOS 3.x、Bazzite（或其他 rpm-ostree Fedora 系统）、Nobara、
 CachyOS 上以 root 运行安装器：
+
+无参数交互安装的命令和提示流程见[快速上手](#快速上手)。也可以通过命令行
+选项提供配置：
 
 ```sh
 sudo ./install.sh --wled 192.168.1.50 --num-leds 8
 ```
 
+### 发行版准备
+
 安装器会检测发行版，并在询问配置前准备内核构建环境：
 
-| 发行版 | 安装器行为 |
-| --- | --- |
-| **SteamOS** | 临时关闭 `steamos-readonly`，安装 `base-devel`、匹配的 `linux-neptune-*-headers`、Tkinter 和 polkit，然后在退出时恢复只读状态。SteamOS 已有 `ID=steamos`，所以跳过兼容启动器。 |
-| **Bazzite / rpm-ostree** | 只通过 `rpm-ostree` 分层安装缺少的 `kernel-devel`、`gcc`、`make`、Python/Tkinter 和 polkit。若另一个系统事务正在运行，或有软件包需要分层，请等待事务完成或按提示重启，然后再次运行相同命令。 |
-| **CachyOS / Arch** | 找出当前内核所属的软件包（例如 `linux-cachyos`、`linux-cachyos-lts`），安装匹配的 `*-headers`、`base-devel`、Tkinter 和 polkit。若内核由 Clang 构建，则根据内核配置检测并安装/使用 Clang 和 LLVM。 |
-| **Nobara / Fedora** | 安装 `kernel-devel-uname-r == $(uname -r)`；若不可用则使用默认 `kernel-devel`，并安装 `gcc`、`make`、Python/Tkinter 和 polkit。 |
+- **SteamOS：** 临时解除根文件系统只读状态，安装 `base-devel`、匹配的
+  `linux-neptune-*-headers`、Tkinter 和 polkit，退出时恢复原状态。
+  SteamOS 已报告 `ID=steamos`，因此跳过兼容启动器。
+- **Bazzite / rpm-ostree：** 通过 `rpm-ostree` 分层安装缺少的构建和 GUI
+  依赖。若系统事务正在运行或需要重启，按提示处理后重新运行安装器。
+- **CachyOS / Arch：** 查找当前内核所属软件包并安装匹配头文件、
+  `base-devel`、Tkinter 和 polkit；若内核由 Clang 构建，则准备 Clang/LLVM。
+- **Nobara / Fedora：** 优先安装匹配的 `kernel-devel-uname-r`，不可用时
+  使用默认 `kernel-devel`，并安装构建和 GUI 依赖。
 
-`--num-leds` 表示物理灯带的灯珠数量。Steam 始终看到 17 个逻辑 Valve
-LED；桥接程序会把这 17 个源灯珠映射到配置的物理数量。
+### 验证范围
 
-### 自动兼容性检查
+- **安装流程：** 已在 Bazzite、CachyOS 和 Nobara 上测试通过。
+- **Steam 灯效界面至真实 WLED：** 已在 Bazzite 完成端到端验证。
+- **其他内核、Secure Boot、串口控制器和硬件组合：** 需在目标系统验证；
+  CI 未覆盖所有组合。
 
-[兼容性工作流](.github/workflows/compatibility.yml) 会运行 Python 测试和
-Shell 检查，覆盖 SteamOS、Bazzite、Nobara、CachyOS 的发行版检测分支，
-并通过模拟 `pacman` 测试 SteamOS/CachyOS 的内核头文件选择。Shell 测试
-覆盖安装器输入校验，并验证内核构建产物被放入 `kernel/.build/`、
-且可由 `make clean` 清除。Ubuntu job 会先安装 Tkinter 再运行管理器测试。
-工作流还会在 Fedora 和 Arch 容器中安装管理器依赖，以验证软件包名称、
-Tkinter 和 polkit 是否可用，无需在本机安装这些系统。从任何操作系统
-push 都会由 GitHub 托管 runner 执行，push 所用系统不会改变测试环境。
+### 物理 LED 数量
 
-这些测试不会加载内核模块，也无法完全模拟实际运行内核、Secure Boot、
-systemd 或 Steam 会话。此类情况仍需在匹配的机器或一次性虚拟机中验证。
-CI 能尽早发现常见安装器和软件包问题，但不代表所有硬件都完全兼容。
+`--num-leds` 表示物理灯带的灯珠数量。Steam 始终看到 17 个逻辑 Valve LED；
+桥接程序会把这 17 个源灯珠映射到配置的物理数量。
 
-### 真机验收
-
-在匹配的系统上安装后，先检查服务和逻辑 LED 接口：
-
-```sh
-systemctl --no-pager status steamos-wled.service
-cat /sys/module/steamos_wled/parameters/num_leds
-ls /sys/class/leds/valve-leds0
-journalctl -u steamos-wled.service -b
-```
-
-模块应暴露 17 个逻辑 LED；配置的物理输出数量可以不同。在非 SteamOS
-发行版上通过兼容启动器打开 Steam，依次测试纯色、呼吸、彩虹、巡逻和关闭，
-确认实体灯带响应。使用 USB 或双路输出时，拔出再接回串口适配器，确认 USB
-输出能自行恢复且不会中断 WLED。若要确认 Steam 是否正在发送帧，先停止桥接
-服务，再打开只能由单个进程读取的诊断设备：
-
-```sh
-sudo systemctl stop steamos-wled.service
-python3 tools/led_watch.py --duration 30
-sudo systemctl start steamos-wled.service
-```
-
-启用 Secure Boot 时，还要确认模块由已注册的密钥签名。内核升级后重复检查，
-确认服务能使用匹配头文件重新构建模块。这些是人工真机检查；CI 不会加载模块
-或模拟 Steam 会话。
+### 内核更新与 Secure Boot
 
 内核模块始终在 `/opt/steamos-wled/kernel` 中构建并通过 `insmod` 加载，
 不会写入 `/lib/modules`。这使其可以安装在不可变系统上。内核升级后，
@@ -237,18 +255,9 @@ sudo systemctl start steamos-wled.service
 `akmods` 密钥（Nobara 和部分 Bazzite 配置），安装器会尝试使用它；否则
 请使用已注册的密钥签名，或关闭 Secure Boot。
 
-兼容启动器需要原生 Steam（`/usr/bin/steam`）。Flatpak 版 Steam 在沙箱中
-无法访问本项目的内核设备。
+### 无人值守安装
 
-在交互式终端中，若未通过命令行指定对应选项，安装器会显示可编辑的默认配置：
-
-- 输出方式：`wled`、`usb` 或 `both`
-- WLED IP 地址和 UDP 端口
-- USB 串口设备、波特率和协议
-- 实际输出 LED 数量
-
-按 Enter 使用显示的默认值。命令行参数会覆盖对应的提示。使用
-`--no-prompt` 可进行无人值守/脚本安装；此时需通过参数提供所有必需设置，例如：
+无人值守或脚本安装时，使用 `--no-prompt` 并通过参数提供所有必需设置，例如：
 
 ```sh
 sudo ./install.sh --no-prompt \
@@ -258,6 +267,13 @@ sudo ./install.sh --no-prompt \
   --usb-baud 115200 \
   --num-leds 64
 ```
+
+### Steam 兼容启动器与自启动
+
+兼容启动器需要原生 Steam（`/usr/bin/steam`）。Flatpak 版 Steam 在沙箱中
+无法访问本项目的内核设备。启动器只对 Steam 应用 `LD_PRELOAD` shim，
+不会改写系统 `/etc/os-release`。shim 安装在 `/opt/steamos-wled/spoof`；
+安装器目前只部署 64 位版本。
 
 安装器会立即启用并启动 LED 桥接服务。在 Bazzite、Nobara 和 CachyOS 上，
 安装器会创建 `/usr/local/bin/steam-steamos-wled` 和
@@ -292,6 +308,8 @@ WLED 地址/端口、物理 LED 数量以及 USB 设备/波特率/协议。点�
 存在安装清单时，管理器会按清单恢复；没有清单的旧版安装默认保留
 `/etc/steamos-wled.conf`。图形界面不提供命令行的 `--remove-config` 选项。
 
+### 输出模式与串口参数
+
 使用 `--output-mode usb` 或 `--output-mode both` 可启用 USB 串口输出。
 所有选项见 `sudo ./install.sh --help`。
 支持的波特率为 115200、230400、460800、500000、576000、921600、
@@ -319,10 +337,49 @@ sudo ./uninstall.sh
 
 卸载不会自动移除系统构建工具、Python/Tkinter、polkit 或内核头文件。
 
-SteamOS 兼容功能使用 `LD_PRELOAD` shim；**不会改写系统的
-`/etc/os-release`**。兼容启动器只对 Steam 应用 shim，以呈现 SteamOS 身份；文件位于
-`/opt/steamos-wled/spoof`。
-安装器目前只构建和安装 64 位 shim；仓库中的 32 位 shim 源码尚未构建或部署。
+## 验证安装
+
+### 自动兼容性检查
+
+[兼容性工作流](.github/workflows/compatibility.yml)覆盖：
+
+- Python 与 Shell 测试，包括安装器输入和内核构建目录布局。
+- SteamOS、Bazzite、Nobara、CachyOS 的发行版检测；SteamOS/CachyOS
+  的头文件选择也会通过模拟 `pacman` 检查。
+- Ubuntu、Fedora 和 Arch CI 环境中的管理器依赖。
+
+CI 由 GitHub runner 执行，与开发者本机的操作系统无关。它不会加载内核
+模块，也无法复现所有运行内核、Secure Boot、systemd 或 Steam 会话；
+这些情况需要在目标系统验证。
+
+### 真机验收
+
+1. 安装后检查服务和逻辑 LED 接口：
+
+   ```sh
+   systemctl --no-pager status steamos-wled.service
+   cat /sys/module/steamos_wled/parameters/num_leds
+   ls /sys/class/leds/valve-leds0
+   journalctl -u steamos-wled.service -b
+   ```
+
+2. 确认模块暴露 17 个逻辑 LED；物理输出数量可以不同。在非 SteamOS
+   发行版上通过兼容启动器打开 Steam，测试纯色、呼吸、彩虹、巡逻和关闭。
+
+3. 使用 USB 或双路输出时，拔出再接回串口适配器，确认 USB 能恢复且不影响
+   WLED。
+
+4. 若要确认 Steam 是否在发送帧，先停止桥接服务，再打开只能由单个进程读取
+   的诊断设备：
+
+   ```sh
+   sudo systemctl stop steamos-wled.service
+   python3 tools/led_watch.py --duration 30
+   sudo systemctl start steamos-wled.service
+   ```
+
+5. 启用 Secure Boot 时，确认模块由已注册的密钥签名。内核升级后再次检查，
+   确认服务能用匹配头文件重建模块。
 
 ## 手动构建内核模块
 
@@ -516,85 +573,9 @@ journalctl -u steamos-wled -n 40 --no-pager
 `/etc/steamos-wled.conf`，不要在 unit 中覆盖它。`--wled ""` 会回退到配置
 文件；但完全缺少参数值时无法恢复。
 
-## Steam 客户端验证记录
+## 技术记录
 
-本节记录对 Steam 客户端行为的实际测试和逆向观察。Steam 的 LED 控制不是
-由 `steamos-manager` 的 D-Bus 接口提供，而是在客户端 `steamui.so` 中实现：
-包括 `CLEDController`、`CLEDDeviceSysfs`，以及供客户端 WebUI 使用的
-`LEDManager` RPC（`GetState`、`SetEnabled`、`SetColor`、`SetSpeed`、
-`SetEffect`、`SetBrightness`、`NotifyStateChanged`）。
-
-客户端使用的主要 sysfs 路径包括：
-
-```
-#LED_JoystickRing   /sys/class/leds/go_s:rgb:joystick_rings
-#LED_FrontBar       /sys/class/leds/valve-leds
-```
-
-客户端也支持通过 `/sys/class/leds/*` 枚举设备的隐藏启动参数
-`-led-enumerate-sysfs-all`。`valve-leds` 前缀和 `%s[%d]` 格式与
-`steamos_wled.c` 注册的名称一致。字符串中没有发现附近有
-`sys_vendor`、`product_name`、`Fremont`、`F7F` 或 DMI 条件；这支持客户端
-按设备路径识别的判断，但单独来看并不能完全证明这一点。
-
-Steam UI 中的灯效名称包括 `patrol`、`breathe`、`rainbow`、`solid`，
-并不完全等同于内核枚举的 `patrol`、`breath`、`factory`、`normal`、
-`off`、`rainbow`、`demo`、`manual`。可能的解释是 UI 只显示用户可选的
-子集，并在写入 sysfs 前转换成内核使用的名称。
-
-客户端字符串还包含两个隐藏启动参数：
-
-```
--testled                   创建一个测试 LED 设备
--led-enumerate-sysfs-all   枚举所有 sysfs LED 设备
-```
-
-测试发现：
-
-- `-testled` 会让 Big Picture 自定义菜单出现“Test LED”和
-  “Test LED Multi”。没有它，即使设置了 `-led-enumerate-sysfs-all` 和
-  `SteamDeck=1`，测试项目也不会出现；仅使用
-  `-led-enumerate-sysfs-all` 也不会让真实 `valve-leds[N]` 出现在界面中。
-- 点击“Test LED Multi”时，`valve-leds[0]` 的 sysfs 属性没有写入记录。
-  通过内核 dynamic debug 确认，即使权限正确也没有写入。
-- 因此这些测试条目是内存中的模拟设备，不是对 `/sys/class/leds/*` 的实际
-  枚举；它们不会控制真实灯带。
-
-进一步检查发现 Steam 的 `Plat_IsSteamOS()`（以及
-`Plat_IsSteamOSGameMode`、`Plat_IsGamescope`、
-`Plat_IsSteamOSManagementEnabled` 等相关函数）会限制多个 SteamOS 专属功能。
-在测试的客户端版本中，Steam 自带灯效自定义功能受 SteamOS 身份影响。
-
-**兼容启动器的测试结果：** 在 Bazzite 等非 SteamOS 系统上，项目使用
-`LD_PRELOAD` shim 只对 Steam 进程呈现 SteamOS 身份，不修改系统的
-`/etc/os-release`。通过该启动器启动 Steam 后，真实的效果选择和逐灯颜色
-控制能够写入 `valve-leds[N]`，并可由桥接程序输出到真实 WLED 灯带。
-
-历史上也曾通过临时 bind mount `/etc/os-release` 验证该身份判断；但此文件
-会被 `rpm-ostree`、Flatpak、PackageKit 等多个系统组件读取，因此不建议把
-这种方式作为日常配置。请使用项目兼容启动器，且不要长期将伪造的
-`os-release` 挂载到系统路径。
-
-## 曾考虑的替代方案：OpenRGB + 主板 ARGB 接口
-
-在选用 ESP32 + WLED 之前，也评估过将灯带直接接到主板 5V ARGB 接口，
-再由 OpenRGB 驱动。ARGB 通常采用 5V 单线 WS2812B/WS2811 系列协议，
-标准 WS2812B 灯带可直接连接三针 5V ARGB 接口。OpenRGB SDK 使用有版本
-定义的 TCP 二进制协议（默认端口 6742），也有成熟的 Python 客户端
-`openrgb-python`。
-
-主要问题在 Linux 主板硬件支持：根据 OpenRGB 文档，ASUS 和 ASRock 的
-部分 RGB 控制器位于未被标准 Linux 内核开放的 SMBus 接口后面。
-OpenRGB 需要额外的内核补丁来开放相关 SMBus 接口，该补丁并未进入主线
-内核。采用此方案还可能需要在 Valve 的 `neptune` 内核上叠加第二个外部
-补丁，并增加每次 SteamOS 内核更新后的维护负担；类似 AM5 主板也有
-OpenRGB 与 amdgpu-DM I²C 兼容性问题的用户反馈。
-
-因此目前仍以 **ESP32 + WLED** 为主要方案：只需本项目的一个内核模块，
-无需额外补丁，也不依赖主板厂商特有的 SMBus 行为。OpenRGB 方案可作为
-未来移除 ESP32 的扩展方向，但目前不是更可靠的替代方案。
-
-## 许可证
-
-本仓库采用的许可证及第三方代码归属请参阅仓库中的 [LICENSE](LICENSE)
-文件和上方“许可证与致谢”一节。
+Steam 自带的灯效界面要求 Steam 识别为 SteamOS；在 Bazzite 上已验证，
+通过兼容启动器可实现逐灯控制并输出到真实 WLED，且不会修改系统的
+`/etc/os-release`。OpenRGB + 主板 ARGB 曾作为替代方案评估；目前仍推荐
+ESP32 + WLED，以避免依赖主板 SMBus 和额外内核补丁。
