@@ -33,6 +33,8 @@ Run with:
 """
 
 import math
+import os
+import struct
 import unittest
 from unittest import mock
 
@@ -41,16 +43,45 @@ from steamos_wled_bridge import (
     DELAY_MAX,
     EFFECT_MANUAL,
     GAMMA,
+    HDR_FMT,
     FrameStats,
     apply_gamma,
     build_outputs,
     dial_response,
     linear_from_delay,
+    read_coalesced_frames,
+    read_frame,
     remap_rgb,
     BreathRenderer,
     PatrolRenderer,
     RainbowRenderer,
 )
+
+
+class TestReadCoalescedFrames(unittest.TestCase):
+    def test_returns_all_frames_in_burst_for_stats_and_final_frame(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+
+        num_leds = 17
+        red = [(255, 0, 0)] * num_leds
+        green = [(0, 255, 0)] * num_leds
+
+        def pack_frame(rgb):
+            header = struct.pack(
+                HDR_FMT, 1, EFFECT_MANUAL, 0, 0, 0, 0, 0, 255, num_leds)
+            return header + bytes(channel for pixel in rgb for channel in pixel)
+
+        os.write(write_fd, pack_frame(red) + pack_frame(green))
+        initial = read_frame(read_fd, num_leds)
+        frames = read_coalesced_frames(
+            read_fd, num_leds, initial, quiet_window=0.001, max_window=0.005)
+
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(frames[0][0][1], red)
+        self.assertEqual(frames[-1][0][1], green)
+        self.assertLess(frames[0][1], frames[-1][1])
 
 
 class TestLinearFromDelay(unittest.TestCase):

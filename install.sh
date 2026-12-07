@@ -5,6 +5,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/lib/platform.sh"
 . "$HERE/lib/desktop.sh"
+. "$HERE/lib/settings.sh"
 INSTALL_DIR="/opt/steamos-wled"
 STATE_DIR="/var/lib/steamos-wled"
 LOADER="/usr/local/bin/steamos-wled-load-module"
@@ -114,15 +115,19 @@ die() {
 	exit 1
 }
 
+require_option_value() {
+	[[ $# -ge 2 ]] || die "$1 requires a value."
+}
+
 while [[ $# -gt 0 ]]; do
 	case "$1" in
-		--wled) WLED_HOST="$2"; WLED_HOST_SET=1; shift 2 ;;
-		--port) WLED_PORT="$2"; WLED_PORT_SET=1; shift 2 ;;
-		--num-leds) NUM_LEDS="$2"; NUM_LEDS_SET=1; shift 2 ;;
-		--output-mode) OUTPUT_MODE="$2"; OUTPUT_MODE_SET=1; shift 2 ;;
-		--usb-device) USB_DEVICE="$2"; USB_DEVICE_SET=1; shift 2 ;;
-		--usb-baud) USB_BAUD="$2"; USB_BAUD_SET=1; shift 2 ;;
-		--usb-protocol) USB_PROTOCOL="$2"; USB_PROTOCOL_SET=1; shift 2 ;;
+		--wled) require_option_value "$@"; WLED_HOST="$2"; WLED_HOST_SET=1; shift 2 ;;
+		--port) require_option_value "$@"; WLED_PORT="$2"; WLED_PORT_SET=1; shift 2 ;;
+		--num-leds) require_option_value "$@"; NUM_LEDS="$2"; NUM_LEDS_SET=1; shift 2 ;;
+		--output-mode) require_option_value "$@"; OUTPUT_MODE="$2"; OUTPUT_MODE_SET=1; shift 2 ;;
+		--usb-device) require_option_value "$@"; USB_DEVICE="$2"; USB_DEVICE_SET=1; shift 2 ;;
+		--usb-baud) require_option_value "$@"; USB_BAUD="$2"; USB_BAUD_SET=1; shift 2 ;;
+		--usb-protocol) require_option_value "$@"; USB_PROTOCOL="$2"; USB_PROTOCOL_SET=1; shift 2 ;;
 		--steam-autostart) STEAM_AUTOSTART=1; STEAM_AUTOSTART_SET=1; shift ;;
 		--no-steam-autostart) STEAM_AUTOSTART=0; STEAM_AUTOSTART_SET=1; shift ;;
 		--no-prompt) NO_PROMPT=1; shift ;;
@@ -131,10 +136,27 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 
+OUTPUT_MODE="${OUTPUT_MODE,,}"
+USB_PROTOCOL="${USB_PROTOCOL,,}"
+
 if [[ $EUID -ne 0 ]]; then
 	echo "Run as root: sudo $0"
 	exit 1
 fi
+
+PREFLIGHT_MODE="$OUTPUT_MODE"
+PREFLIGHT_HOST="$WLED_HOST"
+if [[ "$NO_PROMPT" == "0" && -t 0 ]]; then
+	if [[ "$OUTPUT_MODE_SET" == "0" ]]; then
+		PREFLIGHT_MODE="usb"
+	fi
+	if [[ "$WLED_HOST_SET" == "0" && "$PREFLIGHT_MODE" != "usb" ]]; then
+		PREFLIGHT_HOST="preflight.invalid"
+	fi
+fi
+validate_installer_settings \
+	"$PREFLIGHT_MODE" "$PREFLIGHT_HOST" "$WLED_PORT" "$NUM_LEDS" \
+	"$USB_DEVICE" "$USB_BAUD" "$USB_PROTOCOL" || exit 1
 
 # ---------------------------------------------------------------------------
 # Distribution detection
@@ -403,22 +425,11 @@ if [[ "$NO_PROMPT" == "0" && -t 0 ]]; then
 		esac
 	fi
 fi
-if [[ ! "$NUM_LEDS" =~ ^[0-9]+$ ]] || (( NUM_LEDS < 1 || NUM_LEDS > 256)); then
-	echo "Invalid --num-leds: $NUM_LEDS"
-	exit 1
-fi
-if [[ "$OUTPUT_MODE" != "wled" && "$OUTPUT_MODE" != "usb" && "$OUTPUT_MODE" != "both" ]]; then
-	echo "Invalid --output-mode: $OUTPUT_MODE"
-	exit 1
-fi
-if [[ "$USB_PROTOCOL" != "adalight" && "$USB_PROTOCOL" != "json" ]]; then
-	echo "Invalid USB serial protocol: $USB_PROTOCOL"
-	exit 1
-fi
-if [[ "$OUTPUT_MODE" != "usb" && -z "$WLED_HOST" ]]; then
-	echo "--wled is required for output mode '$OUTPUT_MODE'"
-	exit 1
-fi
+OUTPUT_MODE="${OUTPUT_MODE,,}"
+USB_PROTOCOL="${USB_PROTOCOL,,}"
+validate_installer_settings \
+	"$OUTPUT_MODE" "$WLED_HOST" "$WLED_PORT" "$NUM_LEDS" \
+	"$USB_DEVICE" "$USB_BAUD" "$USB_PROTOCOL" || exit 1
 
 DESK_USER="${SUDO_USER:-}"
 if [[ -z "$DESK_USER" || "$DESK_USER" == "root" ]]; then
@@ -615,15 +626,8 @@ install -D -m644 "$HERE/kernel/99-steamos-wled.rules" \
 udevadm control --reload-rules 2>/dev/null || true
 
 CONFIG_TMP="$(mktemp /etc/.steamos-wled.conf.XXXXXX)"
-sed \
-	-e "s/__OUTPUT_MODE__/$OUTPUT_MODE/g" \
-	-e "s/__WLED_HOST__/$WLED_HOST/g" \
-	-e "s/__WLED_PORT__/$WLED_PORT/g" \
-	-e "s/__NUM_LEDS__/$NUM_LEDS/g" \
-	-e "s|__USB_SERIAL_DEVICE__|$USB_DEVICE|g" \
-	-e "s/__USB_SERIAL_BAUD__/$USB_BAUD/g" \
-	-e "s/__USB_SERIAL_PROTOCOL__/$USB_PROTOCOL/g" \
-	"$HERE/bridge/steamos-wled.conf" > "$CONFIG_TMP"
+write_bridge_config "$CONFIG_TMP" "$OUTPUT_MODE" "$WLED_HOST" \
+	"$WLED_PORT" "$NUM_LEDS" "$USB_DEVICE" "$USB_BAUD" "$USB_PROTOCOL"
 chmod 644 "$CONFIG_TMP"
 mv -f -- "$CONFIG_TMP" /etc/steamos-wled.conf
 CONFIG_TMP=""

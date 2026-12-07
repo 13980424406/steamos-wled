@@ -25,9 +25,11 @@ steamos-wled/
 │   ├── admin_helper.py        # privileged operations via polkit
 │   └── i18n.py                # manager language selection and messages
 ├── lib/
-│   └── platform.sh             # shared distro detection and header selection
+│   ├── platform.sh             # shared distro detection and header selection
+│   └── settings.sh              # installer validation and safe config writer
 ├── tests/
-│   └── test_installer_platform.sh
+│   ├── test_installer_platform.sh
+│   └── test_installer_settings.sh
 ├── bridge/
 │   ├── steamos_wled_bridge.py
 │   ├── output.py               # fanout, one worker thread per output leg
@@ -163,6 +165,9 @@ speed slider + `dmesg`, and cross-checked against the real
   `steamui.so` strings-table hit - that figure is almost certainly a
   UI-facing "Speed" percentage that the client scales down to this
   native range before writing to sysfs.
+- The kernel rejects `delay` values outside 0-20 and rejects values above
+  255 for the byte-sized effect parameters instead of silently truncating
+  them in the userspace frame header.
 - Patrol and rainbow both get **slower as `delay` increases**. Breathe
   was confirmed to do the **opposite** on real hardware (higher delay
   = faster) - plausibly because each named effect was its own firmware
@@ -217,7 +222,9 @@ For this project that means:
 - Neither the kernel module nor the bridge needs download-specific
   code: those per-LED writes land in `sw_set_brightness()`, turn into
   ordinary `manual` frames, and are forwarded to WLED/USB like any other
-  color.
+  color. The bridge coalesces rapid per-LED writes over a short bounded
+  window and outputs the latest state in each burst, reducing visible partial
+  frames while keeping the input frame-rate summary accurate.
 - What gates it is the client. If Steam never selects its download mode,
   nothing is written and the bridge has nothing to forward. Only the OS
   identity check described below is known to unlock the Customization
@@ -244,26 +251,64 @@ environment before asking configuration questions:
 | Distribution | What the installer does |
 | --- | --- |
 | **SteamOS** | Temporarily disables `steamos-readonly`, installs `base-devel`, the matching `linux-neptune-*-headers`, Tkinter, and polkit, then re-enables the read-only rootfs on exit. The Steam compatibility launcher is skipped because Steam already sees `ID=steamos`. |
-| **Bazzite / rpm-ostree** | Layers only the missing `kernel-devel`, `gcc`, `make`, Python/Tkinter, and polkit packages with `rpm-ostree`. If anything had to be layered, it exits and asks you to reboot, then run the same command again. |
+| **Bazzite / rpm-ostree** | Layers only the missing `kernel-devel`, `gcc`, `make`, Python/Tkinter, and polkit packages with `rpm-ostree`. If another system transaction is active or packages need layering, wait for the transaction to finish or reboot as requested, then run the same command again. |
 | **CachyOS / Arch** | Finds the package that owns the running kernel (`linux-cachyos`, `linux-cachyos-lts`, ...) and installs its matching `*-headers` package, `base-devel`, Tkinter, and polkit. If the running kernel was built with Clang, it detects that from the kernel configuration and uses/installs Clang and LLVM for the module build. |
 | **Nobara / Fedora** | Installs `kernel-devel-uname-r == $(uname -r)`, falling back to the default `kernel-devel`, plus `gcc`, `make`, Python/Tkinter, and polkit. |
+
+`--num-leds` is the physical output strip length. Steam always sees 17
+logical Valve LEDs; the bridge remaps those 17 source LEDs to the configured
+physical count.
 
 ### Automated compatibility checks
 
 The [compatibility workflow](.github/workflows/compatibility.yml) runs the
 Python tests and shell checks, exercises the SteamOS/Bazzite/Nobara/CachyOS
 detection branches, and tests SteamOS/CachyOS kernel-header selection with
-a mocked `pacman`. A separate shell test verifies that kernel build outputs
-stay under `kernel/.build/` and are removed by `make clean`. It also installs
-the manager's build/runtime packages in
-Fedora and Arch containers, validating the package names and Tkinter/polkit
-availability without installing those operating systems on your machine.
+a mocked `pacman`. Shell tests cover installer input validation and verify
+that kernel build outputs stay under `kernel/.build/` and are removed by
+`make clean`. The Ubuntu job installs Tkinter before running manager tests.
+The workflow also installs the manager's build/runtime packages in Fedora
+and Arch containers, validating package names and Tkinter/polkit availability
+without installing those operating systems on your machine. Pushes from any
+developer operating system run on GitHub-hosted runners; the push machine's
+distribution does not affect the test environment.
 
 These checks do not load a kernel module or fully reproduce each system's
 booted kernel, Secure Boot, systemd, or Steam session. Those still require
 testing on a matching machine or disposable VM; the CI checks catch common
 installer and package regressions earlier, but are not a guarantee of
 complete hardware compatibility.
+
+### Manual hardware acceptance
+
+After installation on a matching system, check the service and logical LED
+interface:
+
+```sh
+systemctl --no-pager status steamos-wled.service
+cat /sys/module/steamos_wled/parameters/num_leds
+ls /sys/class/leds/valve-leds0
+journalctl -u steamos-wled.service -b
+```
+
+The module should expose 17 logical LEDs, while the configured output count
+may differ. Start Steam through the installed compatibility launcher on
+non-SteamOS distributions, try solid color, breath, rainbow, patrol, and off,
+and verify the physical strip follows. For USB or dual output, unplug and
+reconnect the serial adapter and confirm the USB leg recovers without
+interrupting WLED. To tell whether Steam is publishing frames, stop the
+bridge before opening its single-reader diagnostic device:
+
+```sh
+sudo systemctl stop steamos-wled.service
+python3 tools/led_watch.py --duration 30
+sudo systemctl start steamos-wled.service
+```
+
+With Secure Boot enabled, also verify that the module is signed by an
+enrolled key. Repeat the checks after a kernel update to confirm that the
+service rebuilds against matching headers. These are manual hardware checks;
+the CI workflow does not load the module or emulate a Steam session.
 
 The module is always built in `/opt/steamos-wled/kernel` and loaded with
 `insmod`; nothing is written to `/lib/modules`. On immutable systems this
@@ -336,6 +381,9 @@ window at desktop login rather than starting silently in the tray.
 The installer builds and loads `steamos_wled`, installs the udev rule,
 service, and bridge. Use `--output-mode usb` or `--output-mode both` for
 USB serial output. Run `sudo ./install.sh --help` for all options.
+Supported serial rates are 115200, 230400, 460800, 500000, 576000,
+921600, 1000000, and 1500000 baud; the controller
+firmware must support the selected rate.
 
 With `--output-mode both` the two legs are independent: if the WLED
 device is unreachable, or the USB adapter is missing/unplugged, only that
@@ -369,8 +417,8 @@ Uninstallation deliberately leaves system build tools, Python/Tkinter,
 polkit, and kernel headers installed.
 
 The SteamOS compatibility path is provided by an `LD_PRELOAD` shim:
-`/etc/os-release` is never rewritten. The shim only presents SteamOS
-identification to Steam and is installed in `/opt/steamos-wled/spoof`.
+`/etc/os-release` is never rewritten. The shim is applied to Steam by its
+compatibility launcher and is installed in `/opt/steamos-wled/spoof`.
 
 Standard out-of-tree kbuild module:
 
@@ -445,7 +493,10 @@ adding a DKMS dependency.
 The bridge service runs as root because `ExecStartPre` needs root to load
 the module. Steam itself runs as the desktop user and talks to the
 udev-chmodded sysfs attributes, so the LED interface remains available to
-it.
+it. The current udev rule uses mode `0666` for immediate compatibility:
+all local users can write the LED controls. Restricting this to the active
+desktop user would require a managed group or ACL and a login/session
+transition, so the installer intentionally keeps the broader access for now.
 
 ## Running the bridge
 

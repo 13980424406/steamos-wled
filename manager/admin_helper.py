@@ -28,8 +28,11 @@ SERVICE_NAME = "steamos-wled.service"
 UNINSTALL_PATH = Path("/opt/steamos-wled/uninstall.sh")
 AUTOSTART_NAME = "steam-steamos-wled.desktop"
 VALID_OUTPUT_MODES = {"wled", "usb", "both"}
-VALID_USB_BAUDS = {9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600}
+VALID_USB_BAUDS = {
+    115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1500000,
+}
 VALID_USB_PROTOCOLS = {"adalight", "json"}
+SYSTEMCTL_TIMEOUT = 30
 
 
 def validate_settings(settings, language="zh"):
@@ -293,6 +296,7 @@ def apply_settings(
                 check=False,
                 capture_output=True,
                 text=True,
+                timeout=SYSTEMCTL_TIMEOUT,
             )
             if result.returncode:
                 detail = (result.stderr or result.stdout or "").strip()
@@ -300,27 +304,48 @@ def apply_settings(
                     detail or translate(language, "systemctl_restart_failed")
                 )
         except Exception as exc:
-            if old_exists:
-                atomic_write(CONFIG_PATH, old_bytes, mode=old_mode)
-            else:
-                CONFIG_PATH.unlink(missing_ok=True)
-            if autostart_path is not None:
-                if old_autostart is None:
-                    autostart_path.unlink(missing_ok=True)
+            rollback_errors = []
+            try:
+                if old_exists:
+                    atomic_write(CONFIG_PATH, old_bytes, mode=old_mode)
                 else:
-                    atomic_write(
-                        autostart_path,
-                        old_autostart,
-                        owner=(user.pw_uid, user.pw_gid),
+                    CONFIG_PATH.unlink(missing_ok=True)
+            except OSError as rollback_exc:
+                rollback_errors.append(f"config restore: {rollback_exc}")
+            if autostart_path is not None:
+                try:
+                    if old_autostart is None:
+                        autostart_path.unlink(missing_ok=True)
+                    else:
+                        atomic_write(
+                            autostart_path,
+                            old_autostart,
+                            owner=(user.pw_uid, user.pw_gid),
+                        )
+                except OSError as rollback_exc:
+                    rollback_errors.append(f"autostart restore: {rollback_exc}")
+            try:
+                rollback_result = runner(
+                    ["systemctl", "restart", SERVICE_NAME],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=SYSTEMCTL_TIMEOUT,
+                )
+                if rollback_result.returncode:
+                    rollback_detail = (
+                        rollback_result.stderr or rollback_result.stdout or ""
+                    ).strip()
+                    rollback_errors.append(
+                        rollback_detail or "systemctl restart returned a failure status"
                     )
-            runner(
-                ["systemctl", "restart", SERVICE_NAME],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            except (OSError, subprocess.TimeoutExpired) as rollback_exc:
+                rollback_errors.append(f"service restart: {rollback_exc}")
+            detail = str(exc)
+            if rollback_errors:
+                detail += "; rollback errors: " + "; ".join(rollback_errors)
             raise RuntimeError(
-                translate(language, "apply_rollback", detail=exc)
+                translate(language, "apply_rollback", detail=detail)
             ) from exc
     finally:
         _restore_readonly(readonly_was_enabled, language)
@@ -336,7 +361,7 @@ def run_uninstaller(
     command = ["/usr/bin/bash", str(UNINSTALL_PATH)]
     if remove_config:
         command.append("--remove-config")
-    return runner(command, check=False)
+    return runner(command, check=False, timeout=300)
 
 
 def _require_root(language="zh"):
@@ -409,7 +434,13 @@ def main(argv=None):
                     )
                 )
             print(translate(args.language, "helper_uninstall_success"))
-    except (OSError, ValueError, RuntimeError, PermissionError) as exc:
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        PermissionError,
+        subprocess.TimeoutExpired,
+    ) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     return 0

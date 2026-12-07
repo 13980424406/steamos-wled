@@ -48,6 +48,7 @@
 #include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/stringify.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 
@@ -304,11 +305,15 @@ static ssize_t byte_field_store(struct device *dev, struct device_attribute *att
 	struct dev_ext_attribute *ext = container_of(attr, typeof(*ext), attr);
 	int *field = ext->var;
 	unsigned int val;
+	unsigned int max = !strcmp(attr->attr.name, "delay") ?
+		SW_DELAY_RANGE_MAX : 0xff;
 	int ret;
 
 	ret = kstrtouint(buf, 0, &val);
 	if (ret)
 		return ret;
+	if (val > max)
+		return -ERANGE;
 
 	dev_dbg(dev, "%s <- %u\n", attr->attr.name, val);
 

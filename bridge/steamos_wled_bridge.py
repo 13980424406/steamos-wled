@@ -29,6 +29,7 @@ import configparser
 import logging
 import math
 import os
+import select
 import socket
 import struct
 import sys
@@ -78,6 +79,8 @@ EFFECT_OFF = EFFECT_NAMES.index("off")
 
 RENDER_FPS = 40
 RENDER_INTERVAL = 1.0 / RENDER_FPS
+FRAME_COALESCE_QUIET_WINDOW = 0.001
+FRAME_COALESCE_MAX_WINDOW = 0.005
 
 SRC_NUM_LEDS = 17
 SRC_PIXEL_SIZE = 3
@@ -95,7 +98,7 @@ def load_config(path="/etc/steamos-wled.conf"):
         "usb_serial_baud": "115200",
         "usb_serial_protocol": "adalight",
     }
-    cfg = configparser.ConfigParser()
+    cfg = configparser.ConfigParser(interpolation=None)
     cfg.read_dict({"steamos-wled": defaults})
     if os.path.isfile(path):
         cfg.read(path)
@@ -241,6 +244,39 @@ def read_frame(fd: int, num_leds: int):
     rgb = [tuple(rgb_bytes[i:i + 3]) for i in range(0, len(rgb_bytes), 3)]
 
     return header, rgb
+
+
+def read_coalesced_frames(fd: int, num_leds: int, initial_frame,
+                          initial_time=None,
+                          quiet_window=FRAME_COALESCE_QUIET_WINDOW,
+                          max_window=FRAME_COALESCE_MAX_WINDOW):
+    """Collect a short burst of per-LED writes and return every observed frame.
+
+    Steam updates the 17 logical LEDs individually. A short quiet window lets
+    the caller render the final state of that burst rather than every partial
+    intermediate state, while the maximum window keeps continuous streams
+    bounded.
+    """
+    frames = [(
+        initial_frame,
+        time.monotonic() if initial_time is None else initial_time,
+    )]
+    max_deadline = time.monotonic() + max_window
+    quiet_deadline = min(time.monotonic() + quiet_window, max_deadline)
+
+    while True:
+        deadline = min(quiet_deadline, max_deadline)
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            return frames
+        try:
+            readable, _, _ = select.select([fd], [], [], timeout)
+        except InterruptedError:
+            continue
+        if not readable:
+            return frames
+        frames.append((read_frame(fd, num_leds), time.monotonic()))
+        quiet_deadline = min(time.monotonic() + quiet_window, max_deadline)
 
 
 def header_key(header: dict, rgb: list):
@@ -746,17 +782,43 @@ def run(wled_host: str, wled_port: int, device_path: str,
 
     try:
         while True:
-            header, rgb = read_frame(fd, num_leds)
+            first_frame = read_frame(fd, num_leds)
+            first_time = time.monotonic()
+            frame_batch = [(first_frame, first_time)]
+            first_header = first_frame[0]
+            first_effect_idx = first_header["effect_index"]
+            first_effect = (
+                EFFECT_NAMES[first_effect_idx]
+                if first_effect_idx < len(EFFECT_NAMES)
+                else "manual"
+            )
+            if first_effect in ("manual", "normal"):
+                frame_batch = read_coalesced_frames(
+                    fd, num_leds, first_frame, first_time)
+
+            for (frame_header, frame_rgb), received_at in frame_batch:
+                frame_effect_idx = frame_header["effect_index"]
+                frame_effect = (
+                    EFFECT_NAMES[frame_effect_idx]
+                    if frame_effect_idx < len(EFFECT_NAMES)
+                    else "manual"
+                )
+                report = stats.observe(
+                    frame_effect, frame_rgb, received_at)
+                if log.isEnabledFor(logging.DEBUG):
+                    log.debug(
+                        "frame: effect=%s header=%s rgb=%s",
+                        frame_effect,
+                        frame_header,
+                        "".join("%02x%02x%02x" % tuple(pixel)
+                                for pixel in frame_rgb),
+                    )
+                if report is not None:
+                    log_frame_report(stats, report)
+
+            header, rgb = frame_batch[-1][0]
             effect_idx = header["effect_index"]
             effect = EFFECT_NAMES[effect_idx] if effect_idx < len(EFFECT_NAMES) else "manual"
-            report = stats.observe(effect, rgb, time.monotonic())
-
-            if log.isEnabledFor(logging.DEBUG):
-                log.debug("frame: effect=%s header=%s rgb=%s", effect, header,
-                          "".join("%02x%02x%02x" % tuple(pixel) for pixel in rgb))
-
-            if report is not None:
-                log_frame_report(stats, report)
 
             if not header["enabled"] or effect == "off":
                 # Only on the transition - Steam can keep writing frames

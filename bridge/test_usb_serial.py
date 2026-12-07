@@ -15,9 +15,15 @@ import errno
 import os
 import pty
 import select
+import termios
 import unittest
 
-from usb_serial import UsbSerialOutput, encode_adalight_frame
+from usb_serial import (
+    UsbSerialOutput,
+    _BAUD_RATES,
+    _validate_settings,
+    encode_adalight_frame,
+)
 
 
 class FakeSender:
@@ -98,6 +104,21 @@ class TestUsbSerialOutput(unittest.TestCase):
             UsbSerialOutput("/dev/ttyACM0", baud=250000)
         with self.assertRaises(ValueError):
             UsbSerialOutput("/dev/ttyACM0", protocol="ws2812")
+
+    def test_supported_baud_rates_map_to_available_termios_constants(self):
+        for baud in (
+            115200, 230400, 460800, 500000,
+            576000, 921600, 1000000, 1500000,
+        ):
+            with self.subTest(baud=baud):
+                _validate_settings(baud, "adalight")
+                self.assertTrue(hasattr(termios, _BAUD_RATES[baud]))
+
+    def test_baud_rates_outside_supported_list_are_rejected(self):
+        for baud in (9600, 19200, 38400, 57600, 250000):
+            with self.subTest(baud=baud):
+                with self.assertRaises(ValueError):
+                    _validate_settings(baud, "adalight")
 
     def test_frames_reach_a_real_tty(self):
         master, slave = pty.openpty()

@@ -15,8 +15,8 @@ steamos-wled/
 ├── steamos-wled.service
 ├── kernel/                      # 内核模块、Kbuild 和 udev 规则
 ├── manager/                     # 中英文桌面设置与卸载界面
-├── lib/                         # 发行版检测和桌面快捷方式辅助逻辑
-├── tests/                       # 安装器平台测试
+├── lib/                         # 发行版检测、桌面快捷方式和设置校验
+├── tests/                       # 安装器及内核构建布局测试
 ├── bridge/                      # LED 数据桥接与 WLED/USB 输出
 ├── spoof/                       # 仅对 Steam 呈现 SteamOS 身份
 └── tools/led_watch.py           # 原始 LED 帧流诊断工具
@@ -102,6 +102,8 @@ Steam 设置界面。
 
 - 原生范围是 **0 到 20**。Steam UI 中看到的 1–100 数值应是客户端侧的
   “Speed” 百分比，写 sysfs 前会缩放到原生范围。
+- 内核会拒绝超出 0–20 的 `delay`，其他 byte 类型效果参数也不能超过
+  255，避免无效数值在用户空间帧头中被静默截断。
 - `patrol` 和 `rainbow` 的 `delay` 越大，速度越慢。真实硬件上的
   `breath` 则相反；本项目为了不同效果操作一致，统一采用前一种方向。
 - 桥接程序用 0–20 范围内的线性插值映射速度/周期
@@ -134,7 +136,8 @@ Steam 设置界面。
 让亮起的灯珠沿灯带移动。
 
 - 内核模块和桥接程序不需要单独处理下载进度；逐灯写入会变成普通的
-  `manual` 帧，并照常发送到 WLED/USB。
+  `manual` 帧。桥接程序会在短暂且有上限的时间窗内合并连续逐灯写入，
+  输出每个突发中的最新状态以减少中间帧闪烁，同时保留输入帧率统计。
 - 是否触发下载灯效由 Steam 客户端决定。如果客户端没有进入下载模式，
   它就不会写入，桥接程序也没有帧可转发。目前已知只有 SteamOS 身份检查
   会启用 Steam 的自定义灯效面板；下载模式在真实 Steam Machine 上观察到，
@@ -157,23 +160,54 @@ sudo ./install.sh --wled 192.168.1.50 --num-leds 8
 | 发行版 | 安装器行为 |
 | --- | --- |
 | **SteamOS** | 临时关闭 `steamos-readonly`，安装 `base-devel`、匹配的 `linux-neptune-*-headers`、Tkinter 和 polkit，然后在退出时恢复只读状态。SteamOS 已有 `ID=steamos`，所以跳过兼容启动器。 |
-| **Bazzite / rpm-ostree** | 只通过 `rpm-ostree` 分层安装缺少的 `kernel-devel`、`gcc`、`make`、Python/Tkinter 和 polkit。若有软件包需要分层，会提示重启；重启后再次运行相同命令。 |
+| **Bazzite / rpm-ostree** | 只通过 `rpm-ostree` 分层安装缺少的 `kernel-devel`、`gcc`、`make`、Python/Tkinter 和 polkit。若另一个系统事务正在运行，或有软件包需要分层，请等待事务完成或按提示重启，然后再次运行相同命令。 |
 | **CachyOS / Arch** | 找出当前内核所属的软件包（例如 `linux-cachyos`、`linux-cachyos-lts`），安装匹配的 `*-headers`、`base-devel`、Tkinter 和 polkit。若内核由 Clang 构建，则根据内核配置检测并安装/使用 Clang 和 LLVM。 |
 | **Nobara / Fedora** | 安装 `kernel-devel-uname-r == $(uname -r)`；若不可用则使用默认 `kernel-devel`，并安装 `gcc`、`make`、Python/Tkinter 和 polkit。 |
+
+`--num-leds` 表示物理灯带的灯珠数量。Steam 始终看到 17 个逻辑 Valve
+LED；桥接程序会把这 17 个源灯珠映射到配置的物理数量。
 
 ### 自动兼容性检查
 
 [兼容性工作流](.github/workflows/compatibility.yml) 会运行 Python 测试和
 Shell 检查，覆盖 SteamOS、Bazzite、Nobara、CachyOS 的发行版检测分支，
-并通过模拟 `pacman` 测试 SteamOS/CachyOS 的内核头文件选择。它还会在
-临时内核构建环境中验证产物被放入 `kernel/.build/`，并可由
-`make clean` 清除。工作流还会在
-Fedora 和 Arch 容器中安装管理器依赖，以验证软件包名称、Tkinter 和
-polkit 是否可用，无需在本机安装这些系统。
+并通过模拟 `pacman` 测试 SteamOS/CachyOS 的内核头文件选择。Shell 测试
+覆盖安装器输入校验，并验证内核构建产物被放入 `kernel/.build/`、
+且可由 `make clean` 清除。Ubuntu job 会先安装 Tkinter 再运行管理器测试。
+工作流还会在 Fedora 和 Arch 容器中安装管理器依赖，以验证软件包名称、
+Tkinter 和 polkit 是否可用，无需在本机安装这些系统。从任何操作系统
+push 都会由 GitHub 托管 runner 执行，push 所用系统不会改变测试环境。
 
 这些测试不会加载内核模块，也无法完全模拟实际运行内核、Secure Boot、
 systemd 或 Steam 会话。此类情况仍需在匹配的机器或一次性虚拟机中验证。
 CI 能尽早发现常见安装器和软件包问题，但不代表所有硬件都完全兼容。
+
+### 真机验收
+
+在匹配的系统上安装后，先检查服务和逻辑 LED 接口：
+
+```sh
+systemctl --no-pager status steamos-wled.service
+cat /sys/module/steamos_wled/parameters/num_leds
+ls /sys/class/leds/valve-leds0
+journalctl -u steamos-wled.service -b
+```
+
+模块应暴露 17 个逻辑 LED；配置的物理输出数量可以不同。在非 SteamOS
+发行版上通过兼容启动器打开 Steam，依次测试纯色、呼吸、彩虹、巡逻和关闭，
+确认实体灯带响应。使用 USB 或双路输出时，拔出再接回串口适配器，确认 USB
+输出能自行恢复且不会中断 WLED。若要确认 Steam 是否正在发送帧，先停止桥接
+服务，再打开只能由单个进程读取的诊断设备：
+
+```sh
+sudo systemctl stop steamos-wled.service
+python3 tools/led_watch.py --duration 30
+sudo systemctl start steamos-wled.service
+```
+
+启用 Secure Boot 时，还要确认模块由已注册的密钥签名。内核升级后重复检查，
+确认服务能使用匹配头文件重新构建模块。这些是人工真机检查；CI 不会加载模块
+或模拟 Steam 会话。
 
 内核模块始终在 `/opt/steamos-wled/kernel` 中构建并通过 `insmod` 加载，
 不会写入 `/lib/modules`。这使其可以安装在不可变系统上。内核升级后，
@@ -230,6 +264,8 @@ sudo ./install.sh --no-prompt \
 
 使用 `--output-mode usb` 或 `--output-mode both` 可启用 USB 串口输出。
 所有选项见 `sudo ./install.sh --help`。
+支持的波特率为 115200、230400、460800、500000、576000、921600、
+1000000 和 1500000；控制器固件也必须支持所选速率。
 
 当使用 `--output-mode both` 时，WLED 和 USB 输出互相独立：任一设备无法
 连接时，只有该路停止输出，另一条仍继续工作，服务不会退出。USB 设备会
@@ -253,7 +289,7 @@ sudo ./uninstall.sh
 卸载不会自动移除系统构建工具、Python/Tkinter、polkit 或内核头文件。
 
 SteamOS 兼容功能使用 `LD_PRELOAD` shim；**不会改写系统的
-`/etc/os-release`**。shim 只向 Steam 呈现 SteamOS 身份，文件位于
+`/etc/os-release`**。兼容启动器只对 Steam 应用 shim，以呈现 SteamOS 身份；文件位于
 `/opt/steamos-wled/spoof`。
 
 ## 手动构建内核模块
@@ -323,6 +359,9 @@ make udev-install
 
 桥接服务以 root 运行，因为 `ExecStartPre` 需要 root 权限来加载模块。
 Steam 本身仍以桌面用户运行，并通过 udev 修改权限后的 sysfs 属性访问 LED。
+当前 udev 规则使用 `0666`，以保证安装后立即兼容 Steam；这也意味着本机所有
+用户都能写 LED 控制属性。收紧权限需要管理用户组或 ACL，并处理桌面会话/重新
+登录，因此本项目暂时保留该较宽的访问权限。
 
 ## 运行桥接程序
 

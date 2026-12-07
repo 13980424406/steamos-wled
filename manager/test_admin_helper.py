@@ -63,6 +63,25 @@ class ValidateSettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             admin_helper.validate_settings(self.settings)
 
+    def test_accepts_wled_supported_usb_baud_rates(self):
+        for baud in (
+            115200, 230400, 460800, 500000,
+            576000, 921600, 1000000, 1500000,
+        ):
+            with self.subTest(baud=baud):
+                self.settings["usb_baud"] = str(baud)
+                self.assertEqual(
+                    admin_helper.validate_settings(self.settings)["usb_baud"],
+                    baud,
+                )
+
+    def test_rejects_baud_rates_not_supported_by_wled(self):
+        for baud in (9600, 19200, 38400, 57600, 250000):
+            with self.subTest(baud=baud):
+                self.settings["usb_baud"] = str(baud)
+                with self.assertRaises(ValueError):
+                    admin_helper.validate_settings(self.settings)
+
     def test_rejects_whitespace_in_wled_host(self):
         self.settings["wled_host"] = "wled room"
         with self.assertRaises(ValueError):
@@ -230,6 +249,7 @@ class ApplySettingsTests(unittest.TestCase):
             check=False,
             capture_output=True,
             text=True,
+            timeout=admin_helper.SYSTEMCTL_TIMEOUT,
         )
 
     def test_restart_failure_restores_previous_configuration(self):
@@ -242,7 +262,41 @@ class ApplySettingsTests(unittest.TestCase):
             ]
         )
 
-        with self.assertRaisesRegex(RuntimeError, "已恢复原配置"):
+        with self.assertRaisesRegex(RuntimeError, "已尝试恢复原配置"):
+            admin_helper.apply_settings(self.settings, runner=runner)
+
+        self.assertEqual(self.config_path.read_bytes(), original)
+        self.assertEqual(runner.call_count, 2)
+
+    def test_rollback_restart_failure_is_reported(self):
+        original = b"[steamos-wled]\nwled_host = old-host\n"
+        self.config_path.write_bytes(original)
+        runner = mock.Mock(
+            side_effect=[
+                SimpleNamespace(returncode=1, stderr="apply restart failed"),
+                SimpleNamespace(returncode=1, stderr="rollback restart failed"),
+            ]
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "rollback restart failed"):
+            admin_helper.apply_settings(self.settings, runner=runner)
+
+        self.assertEqual(self.config_path.read_bytes(), original)
+
+    def test_restart_timeout_restores_configuration(self):
+        original = b"[steamos-wled]\nwled_host = old-host\n"
+        self.config_path.write_bytes(original)
+        runner = mock.Mock(
+            side_effect=[
+                subprocess.TimeoutExpired(
+                    ["systemctl", "restart", admin_helper.SERVICE_NAME],
+                    admin_helper.SYSTEMCTL_TIMEOUT,
+                ),
+                SimpleNamespace(returncode=0, stderr=""),
+            ]
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
             admin_helper.apply_settings(self.settings, runner=runner)
 
         self.assertEqual(self.config_path.read_bytes(), original)

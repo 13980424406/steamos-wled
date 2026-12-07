@@ -411,6 +411,7 @@ class Manager(tk.Tk):
             check=False,
             capture_output=True,
             text=True,
+            timeout=300,
         )
 
     def _set_busy(self, busy):
@@ -444,7 +445,7 @@ class Manager(tk.Tk):
                     self.after(0, self._operation_failed, detail)
                 else:
                     self.after(0, self._operation_succeeded, success_message, on_success)
-            except (OSError, RuntimeError) as exc:
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                 self.after(0, self._operation_failed, str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
