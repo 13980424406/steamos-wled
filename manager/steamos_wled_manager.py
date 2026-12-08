@@ -79,10 +79,18 @@ DEFAULTS = {
     "audio_mode": "gradient",
     "audio_direction": "ltr",
     "audio_release": "0.8",
+    "audio_palette": "spectrum",
+    "spectrum_agc": "normal",
+    "spectrum_attack": "0.7",
+    "spectrum_release": "0.25",
+    "beat_flash": "true",
+    "beat_sensitivity": "1.35",
 }
 OUTPUT_MODE_CODES = ("wled", "usb", "both")
 OVERLAY_MODE_CODES = ("preempt", "blend", "idle_only", "off")
-AUDIO_MODE_CODES = ("gradient", "solid", "pulse")
+AUDIO_MODE_CODES = ("gradient", "solid", "pulse", "spectrum")
+AUDIO_PALETTE_CODES = ("spectrum", "hue", "ratio")
+SPECTRUM_AGC_CODES = ("off", "normal", "vivid", "lazy")
 AUDIO_DIRECTION_CODES = ("ltr", "rtl", "center")
 EXTRA_SETTINGS = (
     "overlay_mode", "overlay_blend",
@@ -93,6 +101,9 @@ EXTRA_SETTINGS = (
     "temp_overlay", "temp_threshold_warm", "temp_threshold_hot",
     "temp_indicator_leds",
     "audio_overlay", "audio_mode", "audio_direction", "audio_release",
+    "audio_palette",
+    "spectrum_agc", "spectrum_attack", "spectrum_release",
+    "beat_flash", "beat_sensitivity",
 )
 
 
@@ -268,6 +279,14 @@ class Manager(tk.Tk):
         self.audio_direction = tk.StringVar()
         self._audio_direction_value = "ltr"
         self.audio_release = tk.StringVar()
+        self.audio_palette = tk.StringVar()
+        self._audio_palette_value = "spectrum"
+        self.audio_agc = tk.StringVar()
+        self._audio_agc_value = "normal"
+        self.audio_attack = tk.StringVar()
+        self.audio_fall = tk.StringVar()
+        self.beat_enabled = tk.BooleanVar(value=True)
+        self.beat_sensitivity = tk.StringVar()
 
         self.notebook = ttk.Notebook(outer)
         self.notebook.grid(row=3, column=0, columnspan=2, sticky="nsew")
@@ -421,6 +440,27 @@ class Manager(tk.Tk):
             "<<ComboboxSelected>>", self._audio_direction_changed)
         row += 1
         self._entry(parent, row, "audio_release", self.audio_release)
+        row += 1
+        self.audio_palette_combo = self._code_combo(
+            parent, row, "audio_palette", self.audio_palette,
+            AUDIO_PALETTE_CODES, "palette_")
+        self.audio_palette_combo.bind(
+            "<<ComboboxSelected>>", self._audio_palette_changed)
+        row += 1
+        self.audio_agc_combo = self._code_combo(
+            parent, row, "spectrum_agc", self.audio_agc,
+            SPECTRUM_AGC_CODES, "agc_")
+        self.audio_agc_combo.bind(
+            "<<ComboboxSelected>>", self._audio_agc_changed)
+        row += 1
+        self._entry(parent, row, "spectrum_attack", self.audio_attack)
+        row += 1
+        self._entry(parent, row, "spectrum_release", self.audio_fall)
+        row += 1
+        self._check(parent, row, "beat_flash", self.beat_enabled,
+                    columnspan=3, pady=(10, 3))
+        row += 1
+        self._entry(parent, row, "beat_sensitivity", self.beat_sensitivity)
 
     def _add_text_widget(self, key, widget):
         self._text_widgets[key] = widget
@@ -494,13 +534,23 @@ class Manager(tk.Tk):
 
     def _audio_mode_changed(self, _event=None):
         self._audio_mode_value = self._code_from_label(
-            self.audio_mode, ("gradient", "solid", "pulse"),
+            self.audio_mode, AUDIO_MODE_CODES,
             "audio_", self._audio_mode_value)
 
     def _audio_direction_changed(self, _event=None):
         self._audio_direction_value = self._code_from_label(
             self.audio_direction, ("ltr", "rtl", "center"),
             "dir_", self._audio_direction_value)
+
+    def _audio_palette_changed(self, _event=None):
+        self._audio_palette_value = self._code_from_label(
+            self.audio_palette, AUDIO_PALETTE_CODES,
+            "palette_", self._audio_palette_value)
+
+    def _audio_agc_changed(self, _event=None):
+        self._audio_agc_value = self._code_from_label(
+            self.audio_agc, SPECTRUM_AGC_CODES,
+            "agc_", self._audio_agc_value)
 
     def _detect_wled(self):
         current = self.wled_host.get().strip()
@@ -591,6 +641,22 @@ class Manager(tk.Tk):
         )
         self.audio_direction.set(
             translate(self.language, f"dir_{self._audio_direction_value}"))
+        self.audio_palette_combo.configure(
+            values=tuple(
+                translate(self.language, f"palette_{code}")
+                for code in AUDIO_PALETTE_CODES
+            )
+        )
+        self.audio_palette.set(
+            translate(self.language, f"palette_{self._audio_palette_value}"))
+        self.audio_agc_combo.configure(
+            values=tuple(
+                translate(self.language, f"agc_{code}")
+                for code in SPECTRUM_AGC_CODES
+            )
+        )
+        self.audio_agc.set(
+            translate(self.language, f"agc_{self._audio_agc_value}"))
         self._render_status()
 
     def _output_mode_label(self, code):
@@ -696,6 +762,18 @@ class Manager(tk.Tk):
             direction if direction in AUDIO_DIRECTION_CODES else "ltr"
         )
         self.audio_release.set(settings.get("audio_release", "0.8"))
+        palette = settings.get("audio_palette", "spectrum").lower()
+        self._audio_palette_value = (
+            palette if palette in AUDIO_PALETTE_CODES else "spectrum"
+        )
+        agc = settings.get("spectrum_agc", "normal").lower()
+        self._audio_agc_value = (
+            agc if agc in SPECTRUM_AGC_CODES else "normal"
+        )
+        self.audio_attack.set(settings.get("spectrum_attack", "0.7"))
+        self.audio_fall.set(settings.get("spectrum_release", "0.25"))
+        self.beat_enabled.set(_as_bool(settings.get("beat_flash"), True))
+        self.beat_sensitivity.set(settings.get("beat_sensitivity", "1.35"))
         self._apply_language()
         if self._config_load_failed:
             self.save_button.configure(state="disabled")
@@ -748,6 +826,12 @@ class Manager(tk.Tk):
             "audio_mode": self._audio_mode_value,
             "audio_direction": self._audio_direction_value,
             "audio_release": self.audio_release.get(),
+            "audio_palette": self._audio_palette_value,
+            "spectrum_agc": self._audio_agc_value,
+            "spectrum_attack": self.audio_attack.get(),
+            "spectrum_release": self.audio_fall.get(),
+            "beat_flash": self.beat_enabled.get(),
+            "beat_sensitivity": self.beat_sensitivity.get(),
         }
 
     def _admin_command(self, args):
@@ -889,6 +973,18 @@ class Manager(tk.Tk):
             validated["audio_direction"],
             "--audio-release",
             "%g" % validated["audio_release"],
+            "--audio-palette",
+            validated["audio_palette"],
+            "--spectrum-agc",
+            validated["spectrum_agc"],
+            "--spectrum-attack",
+            "%g" % validated["spectrum_attack"],
+            "--spectrum-release",
+            "%g" % validated["spectrum_release"],
+            "--beat-flash",
+            "on" if validated["beat_flash"] else "off",
+            "--beat-sensitivity",
+            "%g" % validated["beat_sensitivity"],
         ]
         if self.has_autostart:
             args.extend(

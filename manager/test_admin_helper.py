@@ -109,6 +109,9 @@ class ValidateSettingsTests(unittest.TestCase):
             ({"audio_release": "60"}, "保持时间"),
             ({"audio_mode": "rainbow"}, "VU 模式"),
             ({"audio_direction": "diagonal"}, "VU 方向"),
+            ({"audio_palette": "rainbow"}, "频谱配色"),
+            ({"spectrum_agc": "turbo"}, "自动增益"),
+            ({"beat_sensitivity": "1.0"}, "节拍灵敏度"),
             ({"temp_overlay": "maybe"}, "on/off"),
         )
         for overrides, message in cases:
@@ -141,6 +144,34 @@ class ValidateSettingsTests(unittest.TestCase):
         self.assertEqual(result["temp_indicator_leds"], 3)
         self.assertEqual(result["audio_mode"], "pulse")
         self.assertEqual(result["audio_direction"], "center")
+
+    def test_accepts_spectrum_settings(self):
+        result = admin_helper.validate_settings(dict(
+            self.settings,
+            audio_mode="Spectrum",
+            audio_palette=" HUE ",
+            spectrum_agc="Vivid",
+            spectrum_attack="0.9",
+            spectrum_release="0.1",
+            beat_flash="off",
+            beat_sensitivity="2.0",
+        ))
+        self.assertEqual(result["audio_mode"], "spectrum")
+        self.assertEqual(result["audio_palette"], "hue")
+        self.assertEqual(result["spectrum_agc"], "vivid")
+        self.assertEqual(result["spectrum_attack"], 0.9)
+        self.assertEqual(result["spectrum_release"], 0.1)
+        self.assertFalse(result["beat_flash"])
+        self.assertEqual(result["beat_sensitivity"], 2.0)
+
+    def test_spectrum_defaults_are_applied_to_older_settings(self):
+        result = admin_helper.validate_settings(self.settings)
+        self.assertEqual(result["audio_palette"], "spectrum")
+        self.assertEqual(result["spectrum_agc"], "normal")
+        self.assertEqual(result["spectrum_attack"], 0.7)
+        self.assertEqual(result["spectrum_release"], 0.25)
+        self.assertTrue(result["beat_flash"])
+        self.assertEqual(result["beat_sensitivity"], 1.35)
 
     def test_audio_user_is_not_a_setting_any_more(self):
         result = admin_helper.validate_settings(
@@ -351,6 +382,29 @@ class ApplySettingsTests(unittest.TestCase):
         self.assertEqual(parser.get(section, "temp_overlay"), "true")
         self.assertEqual(parser.get(section, "temp_threshold_warm"), "55")
         self.assertEqual(parser.get(section, "audio_mode"), "pulse")
+
+    def test_writes_spectrum_settings(self):
+        runner = mock.Mock(return_value=SimpleNamespace(returncode=0, stderr=""))
+        admin_helper.apply_settings(dict(
+            self.settings,
+            audio_mode="spectrum",
+            audio_palette="ratio",
+            spectrum_agc="lazy",
+            spectrum_attack="0.5",
+            spectrum_release="0.4",
+            beat_flash="off",
+            beat_sensitivity="1.8",
+        ), runner=runner)
+
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read(self.config_path)
+        section = "steamos-wled"
+        self.assertEqual(parser.get(section, "audio_palette"), "ratio")
+        self.assertEqual(parser.get(section, "spectrum_agc"), "lazy")
+        self.assertEqual(parser.get(section, "spectrum_attack"), "0.5")
+        self.assertEqual(parser.get(section, "spectrum_release"), "0.4")
+        self.assertEqual(parser.get(section, "beat_flash"), "false")
+        self.assertEqual(parser.get(section, "beat_sensitivity"), "1.8")
 
     def test_off_mode_disables_overlays_in_the_config(self):
         runner = mock.Mock(return_value=SimpleNamespace(returncode=0, stderr=""))

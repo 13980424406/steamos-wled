@@ -102,13 +102,15 @@ class FakeOverlays(object):
     def __init__(self):
         self.temperatures = []
         self.audio = []
+        self.beats = []
         self.config = overlays.OverlayConfig()
 
     def update_temperature(self, celsius, now=None):
         self.temperatures.append(celsius)
 
-    def update_audio(self, level, peak=0.0, now=None):
-        self.audio.append((level, peak))
+    def update_audio(self, level, peak=0.0, now=None, spectrum=None, beat=0.0):
+        self.audio.append((level, peak, spectrum))
+        self.beats.append(beat)
 
 
 class TestMonitors(unittest.TestCase):
@@ -299,6 +301,175 @@ class TestSessionUserDetection(unittest.TestCase):
         self.addCleanup(setattr, system_state, "_username_for_uid", original)
         self.assertEqual(
             system_state.detect_session_user(self.root, runner=runner), "deck")
+
+
+class TestSpectrumAnalyser(unittest.TestCase):
+    RATE = 48000
+
+    def tone(self, frequency=1000, amplitude=12000, samples=960):
+        import math
+        return [int(amplitude * math.sin(
+            2 * math.pi * frequency * index / self.RATE))
+            for index in range(samples)]
+
+    def test_agc_lifts_quiet_music_to_full_scale(self):
+        quiet = self.tone(amplitude=400)
+        raw_peak = max(system_state.spectrum_levels(quiet))
+        analyser = system_state.SpectrumAnalyser(agc="normal")
+        levels = analyser.update(quiet)
+        self.assertLess(raw_peak, 0.4)
+        self.assertGreater(max(levels), 0.5)
+
+    def test_agc_off_passes_the_raw_level_through(self):
+        quiet = self.tone(amplitude=400)
+        raw = system_state.spectrum_levels(quiet)
+        analyser = system_state.SpectrumAnalyser(agc="off", attack=1.0)
+        self.assertAlmostEqual(max(analyser.update(quiet)), max(raw), places=6)
+
+    def test_release_is_slower_than_attack(self):
+        analyser = system_state.SpectrumAnalyser(
+            agc="off", attack=1.0, release=0.2)
+        loud = analyser.update(self.tone())
+        self.assertGreater(max(loud), 0.5)
+        after = analyser.update([0] * 960)
+        self.assertLess(max(after), max(loud))
+        self.assertGreater(max(after), 0.0)
+
+    def test_reset_clears_history(self):
+        analyser = system_state.SpectrumAnalyser()
+        analyser.update(self.tone())
+        analyser.reset()
+        self.assertEqual(analyser.update([0] * 960), [0.0] * 16)
+
+    def test_unknown_agc_name_falls_back_to_off(self):
+        analyser = system_state.SpectrumAnalyser(agc="turbo")
+        self.assertEqual(analyser.agc, "off")
+
+
+class TestBeatDetection(unittest.TestCase):
+    RATE = 48000
+
+    def quiet(self):
+        return [0] * 960
+
+    def loud(self):
+        import math
+        return [int(28000 * math.sin(2 * math.pi * 120 * index / self.RATE))
+                for index in range(960)]
+
+    def test_silence_never_beats(self):
+        clock = [0.0]
+        monitor = AudioMonitor(FakeOverlays(), detect=lambda: None,
+                               clock=lambda: clock[0])
+        for _ in range(10):
+            monitor._process(self.quiet())
+            clock[0] += 0.02
+        self.assertTrue(all(beat == 0.0 for beat in monitor.overlays.beats))
+
+    def test_sudden_loud_chunk_is_a_beat(self):
+        clock = [0.0]
+        monitor = AudioMonitor(FakeOverlays(), detect=lambda: None,
+                               clock=lambda: clock[0])
+        monitor._process(self.quiet())
+        clock[0] = 1.0
+        monitor._process(self.loud())
+        self.assertGreater(monitor.overlays.beats[-1], 0.0)
+
+    def test_refractory_period_blocks_double_hits(self):
+        clock = [0.0]
+        monitor = AudioMonitor(FakeOverlays(), detect=lambda: None,
+                               clock=lambda: clock[0])
+        monitor._process(self.quiet())
+        clock[0] = 1.0
+        monitor._process(self.loud())
+        first = monitor.overlays.beats[-1]
+        clock[0] = 1.05
+        monitor._process(self.loud())
+        self.assertGreater(first, 0.0)
+        self.assertEqual(monitor.overlays.beats[-1], 0.0)
+
+    def test_flash_can_be_disabled(self):
+        clock = [0.0]
+        monitor = AudioMonitor(FakeOverlays(), detect=lambda: None,
+                               beat_flash=False, clock=lambda: clock[0])
+        monitor._process(self.quiet())
+        clock[0] = 1.0
+        monitor._process(self.loud())
+        self.assertEqual(monitor.overlays.beats[-1], 0.0)
+    """Pure-python band analyser: no numpy, no FFT tables."""
+
+    RATE = 48000
+
+    def tone(self, frequency, amplitude=12000, samples=960):
+        import math
+        return [int(amplitude * math.sin(
+            2 * math.pi * frequency * index / self.RATE))
+            for index in range(samples)]
+
+    def peak_band(self, levels):
+        return max(range(len(levels)), key=lambda index: levels[index])
+
+    def test_silence_is_all_zero(self):
+        levels = system_state.spectrum_levels([0] * 960)
+        self.assertEqual(len(levels), system_state.SPECTRUM_BANDS)
+        self.assertTrue(all(level == 0.0 for level in levels))
+
+    def test_low_tone_lands_in_a_low_band(self):
+        low = system_state.spectrum_levels(self.tone(110))
+        high = system_state.spectrum_levels(self.tone(4400))
+        self.assertLess(self.peak_band(low), self.peak_band(high))
+        self.assertGreater(low[self.peak_band(low)], 0.4)
+        self.assertGreater(high[self.peak_band(high)], 0.4)
+
+    def test_band_centres_are_log_spaced_and_ordered(self):
+        centres = system_state.spectrum_centres()
+        self.assertEqual(len(centres), system_state.SPECTRUM_BANDS)
+        self.assertEqual(centres, sorted(centres))
+        ratios = [b / a for a, b in zip(centres, centres[1:])]
+        self.assertAlmostEqual(min(ratios), max(ratios), places=6)
+
+    def test_band_edges_bracket_every_centre(self):
+        edges = system_state.spectrum_edges()
+        centres = system_state.spectrum_centres()
+        self.assertEqual(len(edges), len(centres) + 1)
+        for lower, centre, upper in zip(edges, centres, edges[1:]):
+            # The first band starts at its own centre (40 Hz), so this is
+            # <=, not <.
+            self.assertLessEqual(lower, centre)
+            self.assertLessEqual(centre, upper)
+
+    def test_probes_cover_the_range_densely(self):
+        probes = system_state.spectrum_probes()
+        self.assertGreater(len(probes), 40)
+        self.assertEqual(probes[0], system_state.SPECTRUM_LOW_HZ)
+        gaps = [b - a for a, b in zip(probes, probes[1:])]
+        self.assertLessEqual(max(gaps), system_state.SPECTRUM_STEP_HZ)
+
+    def test_mid_band_tone_is_not_lost_between_centres(self):
+        """A tone sitting between two band centres must still show up."""
+        centres = system_state.spectrum_centres()
+        between = (centres[13] + centres[14]) / 2.0
+        levels = system_state.spectrum_levels(self.tone(between))
+        self.assertGreater(max(levels), 0.3)
+
+    def test_quiet_tone_is_below_a_loud_one(self):
+        quiet = system_state.spectrum_levels(self.tone(1000, amplitude=200))
+        loud = system_state.spectrum_levels(self.tone(1000, amplitude=20000))
+        self.assertLess(max(quiet), max(loud))
+
+    def test_empty_input_is_safe(self):
+        self.assertEqual(len(system_state.spectrum_levels([])), 16)
+        self.assertEqual(system_state.spectrum_levels([], bands=0), [])
+
+    def test_monitor_feeds_bands_only_when_asked(self):
+        fake = FakeOverlays()
+        monitor = AudioMonitor(fake, spectrum=True, detect=lambda: None)
+        monitor._process(self.tone(440))
+        self.assertEqual(len(fake.audio[-1][2]), system_state.SPECTRUM_BANDS)
+
+        plain = AudioMonitor(FakeOverlays(), spectrum=False, detect=lambda: None)
+        plain._process(self.tone(440))
+        self.assertIsNone(plain.overlays.audio[-1][2])
 
 
 class TestManagerThreadSafety(unittest.TestCase):

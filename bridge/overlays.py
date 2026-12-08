@@ -25,6 +25,7 @@ arbitration rules can be tested without a kernel module or real
 hardware. Callers inject the clock through ``now=`` arguments.
 """
 
+import colorsys
 import math
 import time
 
@@ -337,6 +338,83 @@ def _audio_gradient(position, color_low, color_high):
     )
 
 
+def _band_mean(spectrum, start, stop):
+    if not spectrum:
+        return 0.0
+    chunk = spectrum[start:stop]
+    return sum(chunk) / len(chunk) if chunk else 0.0
+
+
+def render_spectrum(num_leds, config, spectrum, hue_phase=0.0):
+    """Lay per-band levels across the strip.
+
+    The palette decides where the colours come from:
+
+    * ``spectrum`` - fixed gradient by frequency (the original look)
+    * ``hue``      - one rotating hue driven by the bass, spread slightly
+                     along the strip; the most "alive" of the three
+    * ``ratio``    - one colour mixed from bass/mid/treble energy
+    """
+    if num_leds <= 0:
+        return []
+    if not spectrum:
+        return [BLACK] * num_leds
+
+    palette = config.audio_palette
+    last = len(spectrum) - 1
+    middle = (num_leds - 1) / 2.0
+
+    if palette == "ratio":
+        bass = _band_mean(spectrum, 0, max(2, len(spectrum) // 4))
+        mid = _band_mean(spectrum, len(spectrum) // 4,
+                         max(3 * len(spectrum) // 4, len(spectrum) // 4 + 1))
+        treble = _band_mean(spectrum, max(3 * len(spectrum) // 4, 1),
+                            len(spectrum))
+        base = (int(round(255 * bass)), int(round(255 * mid)),
+                int(round(255 * treble)))
+
+    frame = []
+    for index in range(num_leds):
+        if num_leds == 1:
+            position = 0.0
+        elif config.audio_direction == "rtl":
+            position = 1.0 - index / (num_leds - 1)
+        elif config.audio_direction == "center":
+            position = abs(index - middle) / middle if middle else 0.0
+        else:
+            position = index / (num_leds - 1)
+
+        band = position * last
+        lower = int(band)
+        upper = min(lower + 1, last)
+        fraction = band - lower
+        level = spectrum[lower] * (1.0 - fraction) + spectrum[upper] * fraction
+        level = clamp(level * config.spectrum_gain, 0.0, 1.0)
+        level = level ** config.spectrum_gamma
+
+        if palette == "ratio":
+            color = base
+        elif palette == "hue":
+            hue = (hue_phase + position * 0.22) % 1.0
+            red, green, blue = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+            color = (int(round(red * 255)), int(round(green * 255)),
+                     int(round(blue * 255)))
+        else:
+            color = _audio_gradient(position, config.audio_color_low,
+                                    config.audio_color_high)
+        frame.append(_scale(color, level))
+    return frame
+
+
+def apply_beat(frame, beat):
+    """Add a short global brightness pulse on top of a rendered frame."""
+    if beat <= 0 or not frame:
+        return frame
+    factor = 1.0 + 0.9 * clamp(beat, 0.0, 1.0)
+    return [tuple(min(255, int(round(channel * factor))) for channel in pixel)
+            for pixel in frame]
+
+
 def render_vu(num_leds, config, level, peak):
     """Render the audio VU meter for one frame."""
     if num_leds <= 0:
@@ -347,7 +425,10 @@ def render_vu(num_leds, config, level, peak):
     mode = config.audio_mode
     if mode == "pulse":
         # The whole bar breathes with the level instead of filling up.
-        brightness = 1.0 if level <= 0 else clamp(level * 1.5, 0.0, 1.0)
+        # Silence must be black, not full brightness: the layer stays
+        # latched for audio_release seconds after the last sound, and a
+        # full-brightness frame there reads as a solid color flash.
+        brightness = clamp(level * 1.5, 0.0, 1.0)
         return [_scale(config.audio_solid_color, brightness)] * num_leds
 
     lit_count = level * num_leds
@@ -416,6 +497,14 @@ class OverlayConfig(object):
         self.audio_color_low = (0, 255, 0)
         self.audio_color_high = (255, 0, 0)
         self.audio_solid_color = (0, 174, 239)
+        self.spectrum_gain = 1.0
+        self.spectrum_gamma = 0.8
+        self.audio_palette = "spectrum"
+        self.spectrum_agc = "normal"
+        self.spectrum_attack = 0.7
+        self.spectrum_release = 0.25
+        self.beat_flash = True
+        self.beat_sensitivity = 1.35
 
         for key, value in values.items():
             if hasattr(self, key):
@@ -507,7 +596,7 @@ class OverlayConfig(object):
         config.audio_release = _to_float(
             mapping.get("audio_release"), config.audio_release, 0.0, 30.0)
         config.audio_mode = _to_choice(
-            mapping.get("audio_mode"), ("gradient", "solid", "pulse"),
+            mapping.get("audio_mode"), ("gradient", "solid", "pulse", "spectrum"),
             config.audio_mode)
         config.audio_direction = _to_choice(
             mapping.get("audio_direction"), ("ltr", "rtl", "center"),
@@ -518,6 +607,24 @@ class OverlayConfig(object):
             mapping.get("audio_color_high"), config.audio_color_high)
         config.audio_solid_color = parse_color(
             mapping.get("audio_solid_color"), config.audio_solid_color)
+        config.spectrum_gain = _to_float(
+            mapping.get("spectrum_gain"), config.spectrum_gain, 0.2, 4.0)
+        config.spectrum_gamma = _to_float(
+            mapping.get("spectrum_gamma"), config.spectrum_gamma, 0.2, 3.0)
+        config.audio_palette = _to_choice(
+            mapping.get("audio_palette"), ("spectrum", "hue", "ratio"),
+            config.audio_palette)
+        config.spectrum_agc = _to_choice(
+            mapping.get("spectrum_agc"),
+            ("off", "normal", "vivid", "lazy"), config.spectrum_agc)
+        config.spectrum_attack = _to_float(
+            mapping.get("spectrum_attack"), config.spectrum_attack, 0.05, 1.0)
+        config.spectrum_release = _to_float(
+            mapping.get("spectrum_release"), config.spectrum_release, 0.05, 1.0)
+        config.beat_flash = _to_bool(
+            mapping.get("beat_flash"), config.beat_flash)
+        config.beat_sensitivity = _to_float(
+            mapping.get("beat_sensitivity"), config.beat_sensitivity, 1.05, 3.0)
         return config
 
 
@@ -541,6 +648,10 @@ class _Layer(object):
         self.temperature = None
         self.level = 0.0
         self.peak = 0.0
+        self.spectrum = []
+        self.beat = 0.0
+        self.beat_at = None
+        self.hue_phase = 0.0
 
 
 class OverlayManager(object):
@@ -729,7 +840,8 @@ class OverlayManager(object):
             self._state_latch(layer, active, now)
         return self._state_is_active(layer, now)
 
-    def update_audio(self, level, peak=0.0, now=None):
+    def update_audio(self, level, peak=0.0, now=None, spectrum=None,
+                     beat=0.0):
         """Feed one audio level sample; returns True while active."""
         now = self.now(now)
         layer = self._states[STATE_AUDIO]
@@ -742,6 +854,15 @@ class OverlayManager(object):
         level = clamp(level, 0.0, 1.0)
         layer.level = level
         layer.peak = clamp(peak, 0.0, 1.0)
+        if spectrum is not None:
+            layer.spectrum = [clamp(band, 0.0, 1.0) for band in spectrum]
+            bass = _band_mean(layer.spectrum, 0, 4)
+            # Advance the hue palette: a slow drift plus bass energy, so
+            # a bright low end visibly rotates the colour.
+            layer.hue_phase = (layer.hue_phase + 0.003 + 0.05 * bass) % 1.0
+        if beat and beat > 0:
+            layer.beat = clamp(beat, 0.0, 1.0)
+            layer.beat_at = now
         self._state_latch(layer, level >= self.config.audio_threshold, now)
         return self._state_is_active(layer, now)
 
@@ -794,7 +915,24 @@ class OverlayManager(object):
         if layer.name == STATE_TEMPERATURE:
             return render_temperature(
                 self.num_leds, self.config, layer.temperature, elapsed)
-        return render_vu(self.num_leds, self.config, layer.level, layer.peak)
+        beat = self._beat_envelope(layer, now)
+        if self.config.audio_mode == "spectrum":
+            frame = render_spectrum(self.num_leds, self.config,
+                                    layer.spectrum, layer.hue_phase)
+        else:
+            frame = render_vu(self.num_leds, self.config, layer.level,
+                              layer.peak)
+        return apply_beat(frame, beat)
+
+    @staticmethod
+    def _beat_envelope(layer, now):
+        """Beat strength decays exponentially so the flash is a pulse, not a step."""
+        if not layer.beat or layer.beat_at is None:
+            return 0.0
+        elapsed = now - layer.beat_at
+        if elapsed < 0 or elapsed > 1.0:
+            return 0.0
+        return layer.beat * math.exp(-elapsed / 0.18)
 
     def _apply_policy(self, overlay, now):
         config = self.config

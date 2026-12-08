@@ -32,7 +32,6 @@ Run with:
     cd bridge && python3 -m unittest -v
 """
 
-import math
 import os
 import struct
 import tempfile

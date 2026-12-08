@@ -30,8 +30,10 @@ UNINSTALL_PATH = Path("/opt/steamos-wled/uninstall.sh")
 AUTOSTART_NAME = "steam-steamos-wled.desktop"
 VALID_OUTPUT_MODES = {"wled", "usb", "both"}
 VALID_OVERLAY_MODES = {"preempt", "blend", "idle_only", "off"}
-VALID_AUDIO_MODES = {"gradient", "solid", "pulse"}
+VALID_AUDIO_MODES = {"gradient", "solid", "pulse", "spectrum"}
 VALID_AUDIO_DIRECTIONS = {"ltr", "rtl", "center"}
+VALID_AUDIO_PALETTES = {"spectrum", "hue", "ratio"}
+VALID_SPECTRUM_AGC = {"off", "normal", "vivid", "lazy"}
 VALID_USB_BAUDS = {
     115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1500000,
 }
@@ -47,6 +49,7 @@ OVERLAY_BOOLEAN_DEFAULTS = {
     "resume_animation": True,
     "temp_overlay": False,
     "audio_overlay": False,
+    "beat_flash": True,
 }
 
 
@@ -108,6 +111,9 @@ def validate_settings(settings, language="zh"):
         temp_hot = float(settings.get("temp_threshold_hot", 80.0))
         temp_indicator = int(settings.get("temp_indicator_leds", 0))
         audio_release = float(settings.get("audio_release", 0.8))
+        spectrum_attack = float(settings.get("spectrum_attack", 0.7))
+        spectrum_release = float(settings.get("spectrum_release", 0.25))
+        beat_sensitivity = float(settings.get("beat_sensitivity", 1.35))
     except (TypeError, ValueError) as exc:
         raise ValueError(
             translate(language, "overlay_numeric_invalid")
@@ -126,6 +132,8 @@ def validate_settings(settings, language="zh"):
         raise ValueError(translate(language, "temp_indicator_range"))
     if not 0.0 <= audio_release <= 30.0:
         raise ValueError(translate(language, "audio_release_range"))
+    if not 1.05 <= beat_sensitivity <= 3.0:
+        raise ValueError(translate(language, "beat_sensitivity_range"))
 
     audio_mode = str(settings.get("audio_mode", "gradient")).strip().lower()
     if audio_mode not in VALID_AUDIO_MODES:
@@ -134,6 +142,16 @@ def validate_settings(settings, language="zh"):
         settings.get("audio_direction", "ltr")).strip().lower()
     if audio_direction not in VALID_AUDIO_DIRECTIONS:
         raise ValueError(translate(language, "audio_direction_invalid"))
+
+    audio_palette = str(
+        settings.get("audio_palette", "spectrum")).strip().lower()
+    if audio_palette not in VALID_AUDIO_PALETTES:
+        raise ValueError(translate(language, "audio_palette_invalid"))
+
+    spectrum_agc = str(
+        settings.get("spectrum_agc", "normal")).strip().lower()
+    if spectrum_agc not in VALID_SPECTRUM_AGC:
+        raise ValueError(translate(language, "spectrum_agc_invalid"))
 
     overlay_flags = {
         key: _bool_setting(settings, key, default, language)
@@ -158,6 +176,11 @@ def validate_settings(settings, language="zh"):
         "audio_mode": audio_mode,
         "audio_direction": audio_direction,
         "audio_release": audio_release,
+        "audio_palette": audio_palette,
+        "spectrum_agc": spectrum_agc,
+        "spectrum_attack": spectrum_attack,
+        "spectrum_release": spectrum_release,
+        "beat_sensitivity": beat_sensitivity,
     }
     result.update(overlay_flags)
     return result
@@ -311,6 +334,12 @@ def _config_bytes(settings, original):
         "audio_mode": settings["audio_mode"],
         "audio_direction": settings["audio_direction"],
         "audio_release": "%g" % settings["audio_release"],
+        "audio_palette": settings["audio_palette"],
+        "spectrum_agc": settings["spectrum_agc"],
+        "spectrum_attack": "%g" % settings["spectrum_attack"],
+        "spectrum_release": "%g" % settings["spectrum_release"],
+        "beat_flash": _flag(settings["beat_flash"]),
+        "beat_sensitivity": "%g" % settings["beat_sensitivity"],
     }
     for key, value in values.items():
         config.set(section, key, value)
@@ -539,6 +568,18 @@ def main(argv=None):
         default="ltr",
     )
     apply_parser.add_argument("--audio-release", default="0.8")
+    apply_parser.add_argument(
+        "--audio-palette", choices=sorted(VALID_AUDIO_PALETTES),
+        default="spectrum",
+    )
+    apply_parser.add_argument(
+        "--spectrum-agc", choices=sorted(VALID_SPECTRUM_AGC),
+        default="normal",
+    )
+    apply_parser.add_argument("--spectrum-attack", default="0.7")
+    apply_parser.add_argument("--spectrum-release", default="0.25")
+    apply_parser.add_argument("--beat-flash", choices=("on", "off"))
+    apply_parser.add_argument("--beat-sensitivity", default="1.35")
 
     uninstall_parser = subparsers.add_parser("uninstall")
     uninstall_parser.add_argument("--remove-config", action="store_true")

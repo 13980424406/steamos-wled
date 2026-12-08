@@ -13,11 +13,13 @@ reach only disables that one layer.
 
 import glob
 import logging
+import math
 import os
 import re
 import select
 import subprocess
 import threading
+import time
 
 log = logging.getLogger("steamos_wled_state")
 
@@ -27,6 +29,17 @@ TEMP_SAMPLE_INTERVAL = 2.0
 AUDIO_SAMPLE_RATE = 48000
 AUDIO_CHUNK_SECONDS = 0.02
 AUDIO_RETRY_INTERVAL = 5.0
+
+# Spectrum analyser settings. Bands are log-spaced across the range that
+# actually carries musical detail; the signal is decimated first so the
+# Goertzel filter bank stays cheap in pure Python (no numpy needed).
+SPECTRUM_BANDS = 16
+SPECTRUM_DECIMATION = 4
+SPECTRUM_LOW_HZ = 40.0
+SPECTRUM_HIGH_HZ = 5500.0
+SPECTRUM_STEP_HZ = 100.0
+SPECTRUM_FLOOR_DB = -55.0
+SPECTRUM_CEILING_DB = -12.0
 
 
 def _read_int(path):
@@ -81,6 +94,185 @@ def level_from_samples(samples):
         total += sample * sample
     rms = (total / len(samples)) ** 0.5
     return min((rms / 32768.0) * 6.0, 1.0)
+
+
+def spectrum_centres(bands=SPECTRUM_BANDS, low=SPECTRUM_LOW_HZ,
+                     high=SPECTRUM_HIGH_HZ):
+    """Log-spaced band centre frequencies, lowest first."""
+    if bands <= 0:
+        return []
+    if bands == 1:
+        return [low]
+    ratio = (high / low) ** (1.0 / (bands - 1))
+    return [low * ratio ** index for index in range(bands)]
+
+
+def spectrum_edges(bands=SPECTRUM_BANDS, low=SPECTRUM_LOW_HZ,
+                   high=SPECTRUM_HIGH_HZ):
+    """Lower/upper frequency of each band, ``bands + 1`` values."""
+    centres = spectrum_centres(bands, low, high)
+    if not centres:
+        return []
+    edges = [low]
+    for left, right in zip(centres, centres[1:]):
+        edges.append((left * right) ** 0.5)
+    # Float rounding can push the last centre a hair past the ceiling.
+    edges.append(max(high, centres[-1]))
+    return edges
+
+
+def spectrum_probes(low=SPECTRUM_LOW_HZ, high=SPECTRUM_HIGH_HZ,
+                    step=SPECTRUM_STEP_HZ):
+    """Frequencies sampled inside the bands.
+
+    A single probe per log band leaves 40 % gaps between centres, so a
+    pure tone can fall between them and vanish. Probing on a fixed grid
+    keeps every tone within half a step, and taking the strongest probe
+    per band keeps a narrow tone visible instead of averaging it away.
+    """
+    probes = []
+    if low > 0:
+        probes.append(low)
+    index = 1
+    while step * index <= high:
+        if step * index > low:
+            probes.append(step * index)
+        index += 1
+    return probes
+
+
+def _decimate(samples, factor):
+    """Average groups of ``factor`` samples (crude but adequate low pass)."""
+    if factor <= 1:
+        return list(samples)
+    usable = len(samples) - (len(samples) % factor)
+    return [sum(samples[index:index + factor]) / factor
+            for index in range(0, usable, factor)]
+
+
+def _goertzel_power(block, frequency, rate):
+    """Power of one frequency in ``block`` (Goertzel, no FFT table)."""
+    coefficient = 2.0 * math.cos(2.0 * math.pi * frequency / rate)
+    s1 = s2 = 0.0
+    for sample in block:
+        s0 = sample + coefficient * s1 - s2
+        s2, s1 = s1, s0
+    return s1 * s1 + s2 * s2 - coefficient * s1 * s2
+
+
+def _hann(count):
+    if count < 2:
+        return [1.0] * max(count, 0)
+    denominator = count - 1
+    return [0.5 - 0.5 * math.cos(2.0 * math.pi * index / denominator)
+            for index in range(count)]
+
+
+def spectrum_levels(samples, rate=AUDIO_SAMPLE_RATE, bands=SPECTRUM_BANDS,
+                    low=SPECTRUM_LOW_HZ, high=SPECTRUM_HIGH_HZ,
+                    floor_db=SPECTRUM_FLOOR_DB,
+                    ceiling_db=SPECTRUM_CEILING_DB,
+                    decimation=SPECTRUM_DECIMATION):
+    """Per-band energy of one chunk, each mapped to 0..1.
+
+    Silence returns all zeros. Band 0 is the lowest frequency, so the
+    caller can lay the result across the strip left to right.
+    """
+    if not samples or bands <= 0:
+        return [0.0] * max(bands, 0)
+
+    block = _decimate(samples, decimation)
+    if not block:
+        return [0.0] * bands
+    effective_rate = rate / float(max(decimation, 1))
+
+    window = _hann(len(block))
+    windowed = [sample * weight for sample, weight in zip(block, window)]
+    # Hann halves the coherent gain; compensate so a full-scale sine is
+    # close to full scale again.
+    normaliser = 2.0 / (len(block) * 0.5 * 32768.0)
+
+    ceiling = min(high, effective_rate / 2.0)
+    edges = spectrum_edges(bands, low, ceiling)
+    levels = [0.0] * bands
+    if not edges:
+        return levels
+
+    span = max(ceiling_db - floor_db, 1.0)
+    band = 0
+    for frequency in spectrum_probes(low, ceiling):
+        while band < bands - 1 and frequency >= edges[band + 1]:
+            band += 1
+        power = _goertzel_power(windowed, frequency, effective_rate)
+        if power <= 0:
+            continue
+        amplitude = normaliser * math.sqrt(power)
+        if amplitude <= 0:
+            continue
+        decibels = 20.0 * math.log10(amplitude)
+        level = _clamp((decibels - floor_db) / span, 0.0, 1.0)
+        if level > levels[band]:
+            levels[band] = level
+    return levels
+
+
+def _clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+# How fast a band's reference peak decays per chunk. This is the whole
+# difference between WLED's AGC presets: a fast decay reacts to every
+# change in loudness, a slow one keeps quiet passages looking full.
+AGC_DECAY = {
+    "normal": 0.998,
+    "vivid": 0.990,
+    "lazy": 0.9995,
+}
+AGC_FLOOR = 0.05
+
+
+class SpectrumAnalyser(object):
+    """Turns raw band energy into display levels across chunks.
+
+    Three things happen here, in order:
+
+    1. **AGC** - divide each band by its own slowly decaying peak, so a
+       quiet song still fills the strip (WLED's automatic gain control).
+    2. **Asymmetric smoothing** - rise fast, fall slow, which is what
+       stops bars from twitching on every frame.
+    3. **Nothing else** - the renderer decides colors and beat flashes.
+    """
+
+    def __init__(self, bands=SPECTRUM_BANDS, agc="normal",
+                 attack=0.7, release=0.25):
+        self.bands = bands
+        self.agc = agc if agc in AGC_DECAY else "off"
+        self.attack = _clamp(attack, 0.05, 1.0)
+        self.release = _clamp(release, 0.05, 1.0)
+        self.peaks = [0.0] * bands
+        self.smoothed = [0.0] * bands
+
+    def update(self, samples):
+        raw = spectrum_levels(samples, bands=self.bands)
+        decay = AGC_DECAY.get(self.agc, 0.0)
+        levels = []
+        for index, value in enumerate(raw):
+            if decay:
+                peak = max(value, self.peaks[index] * decay)
+                self.peaks[index] = peak
+                level = min(1.0, value / peak) if peak > AGC_FLOOR else 0.0
+            else:
+                level = value
+            previous = self.smoothed[index]
+            factor = self.attack if level > previous else self.release
+            current = previous + (level - previous) * factor
+            self.smoothed[index] = current
+            levels.append(current)
+        return levels
+
+    def reset(self):
+        self.peaks = [0.0] * self.bands
+        self.smoothed = [0.0] * self.bands
 
 
 class TemperatureMonitor(object):
@@ -282,13 +474,25 @@ class AudioMonitor(object):
     """
 
     def __init__(self, overlays, retry_interval=AUDIO_RETRY_INTERVAL,
-                 command=None, popen=None, runner=None, detect=None):
+                 command=None, popen=None, runner=None, detect=None,
+                 spectrum=False, agc="normal", attack=0.7, release=0.25,
+                 beat_flash=True, beat_sensitivity=1.35, clock=None):
         self.overlays = overlays
         self.retry_interval = retry_interval
         self.command = command or _audio_command()
         self._popen = popen or subprocess.Popen
         self._runner = runner
         self._detect = detect or detect_session_user
+        # Only pay for the filter bank when the renderer will use it.
+        self.spectrum = spectrum
+        self.analyser = (SpectrumAnalyser(agc=agc, attack=attack,
+                                         release=release)
+                         if spectrum else None)
+        self.beat_flash = beat_flash
+        self.beat_sensitivity = _clamp(beat_sensitivity, 1.05, 3.0)
+        self._clock = clock or time.monotonic
+        self._energy = 0.0
+        self._last_beat = 0.0
         self._stop = threading.Event()
         self._thread = None
         self.level = 0.0
@@ -407,14 +611,42 @@ class AudioMonitor(object):
             data = os.read(stream.fileno(), chunk_bytes)
             if not data:
                 return
-            samples = _unpack_s16(data)
-            immediate = level_from_samples(samples)
-            self.level = self.level * 0.3 + immediate * 0.7
-            if immediate > self.peak:
-                self.peak = immediate
-            else:
-                self.peak = max(0.0, self.peak - 0.03)
-            self.overlays.update_audio(self.level, self.peak)
+            self._process(_unpack_s16(data))
+
+    def _process(self, samples):
+        """Turn one chunk into level/peak (and bands) for the overlay."""
+        immediate = level_from_samples(samples)
+        self.level = self.level * 0.3 + immediate * 0.7
+        if immediate > self.peak:
+            self.peak = immediate
+        else:
+            self.peak = max(0.0, self.peak - 0.03)
+        bands = self.analyser.update(samples) if self.analyser else None
+        beat = self._detect_beat(self.level)
+        self.overlays.update_audio(self.level, self.peak, spectrum=bands,
+                                   beat=beat)
+
+    def _detect_beat(self, level):
+        """Energy-based beat detector with a refractory period.
+
+        Compares the current level against a slow moving average; a jump
+        well above it is a beat. The ratio also becomes the flash
+        strength, so a kick drum hits harder than a hi-hat.
+        """
+        if not self.beat_flash:
+            self._energy = self._energy * 0.92 + level * 0.08
+            return 0.0
+
+        now = self._clock()
+        self._energy = self._energy * 0.92 + level * 0.08
+        if self._energy <= 0.01:
+            return 0.0
+        if level <= self._energy * self.beat_sensitivity:
+            return 0.0
+        if now - self._last_beat < 0.22:
+            return 0.0
+        self._last_beat = now
+        return _clamp((level / self._energy - 1.0) * 0.8, 0.0, 1.0)
 
 
 def _unpack_s16(data):

@@ -300,11 +300,35 @@ printf 'achievement' | socat - UNIX-SENDTO:/run/steamos-wled/events.sock
 `/sys/class/drm/card*/device/hwmon/hwmon*/temp1_input` 和 `nvidia-smi`。
 `temp_indicator_leds` 可把指示限制在前 N 颗灯珠（`0` 表示整条）。
 
-`audio_overlay` 通过 `pw-record` 捕获默认 PipeWire 输出并显示 VU 表
-（`gradient`、`solid`、`pulse`；方向 `ltr`、`rtl`、`center`）。它**完全
-不依赖 Steam**：只要声音到达默认输出——本地音乐、浏览器、视频播放器、
-Steam 自身界面音——都会驱动 VU 表，Steam 未运行也照样工作，也不经过
-SteamOS 身份伪装。
+`audio_overlay` 通过 `pw-record` 捕获默认 PipeWire 输出，提供四种显示方式
+（`audio_mode`）：
+
+| `audio_mode` | 显示内容 |
+| --- | --- |
+| `gradient`（默认） | 随电平推进的灯条，颜色由低到高 |
+| `solid` | 单一颜色，点亮长度随电平变化 |
+| `pulse` | 单一颜色，整条随电平呼吸 |
+| `spectrum` | 16 个对数频段铺满灯带，颜色对应音高 |
+
+它**完全不依赖 Steam**：只要声音到达默认输出——本地音乐、浏览器、视频
+播放器、Steam 自身界面音——都会驱动 VU 表，Steam 未运行也照样工作，也不
+经过 SteamOS 身份伪装。
+
+`spectrum` 是纯 Python 实现的频谱分析（对抽取后的信号做 Goertzel 滤波器组，
+不依赖 numpy）：在 40 Hz–5.5 kHz 之间约 55 个探测频率，归并为 16 个对数
+频段，每 20 ms 分块约消耗 0.5 ms CPU（播放音乐时约占单核 2.5%）。
+
+可调项参照 WLED 音频 usermod 的设计：
+
+| 设置 | 作用 |
+| --- | --- |
+| `spectrum_gain`、`spectrum_gamma` | 灵敏度与响应曲线 |
+| `spectrum_agc`（`off`/`normal`/`vivid`/`lazy`） | 自动增益：每个频段除以自身缓慢衰减的峰值，轻音乐也能铺满 |
+| `spectrum_attack`、`spectrum_release` | 上升快、下落慢（0.05–1，越大越灵敏） |
+| `audio_palette`（`spectrum`/`hue`/`ratio`） | 配色：按频率固定渐变、低频驱动色相旋转（最"活"）、低/中/高混色 |
+| `beat_flash`、`beat_sensitivity` | 电平突增时整条短促提亮（节拍闪） |
+
+`beat_flash` 对所有音频模式生效，不只是 `spectrum`。
 
 这项没有用户配置项：桥接程序会**自动识别**桌面会话所有者——依据
 `/run/user/<uid>` 下的 PipeWire/PulseAudio 套接字，多个候选时用 logind
@@ -317,7 +341,8 @@ SteamOS 身份伪装。
 Steam 从未输出过帧，则熄灭。
 
 两者默认关闭，因为激活期间会遮住 Steam 自身效果。所有设置位于
-`/etc/steamos-wled.conf`，也可以在桌面管理器中修改。
+`/etc/steamos-wled.conf`，也可以在桌面管理器中修改——其中的
+“温度 · 音频”标签页提供下面的 VU 模式、频谱配色、自动增益与节拍调节。
 
 ## 一键安装
 

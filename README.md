@@ -394,11 +394,37 @@ every 2 seconds. `temp_indicator_leds` limits the indication to the first
 N pixels (`0` = whole strip).
 
 `audio_overlay` captures the default PipeWire sink with `pw-record` and
-shows a VU meter (`gradient`, `solid`, or `pulse`; `ltr`, `rtl`, or
-`center`). It is completely independent of Steam: anything that reaches
-the default output — music, a browser, a video player, Steam's own UI
-sounds — drives the meter, and it works with Steam closed. Nothing about
-it depends on the SteamOS identity shim.
+shows one of four meters (`audio_mode`):
+
+| `audio_mode` | What it shows |
+| --- | --- |
+| `gradient` (default) | Bar that fills with the level, colored low→high |
+| `solid` | One color, filled length follows the level |
+| `pulse` | One color, the whole bar breathes with the level |
+| `spectrum` | 16 log-spaced frequency bands laid across the strip, colored by pitch |
+
+It is completely independent of Steam: anything that reaches the default
+output — music, a browser, a video player, Steam's own UI sounds — drives
+the meter, and it works with Steam closed. Nothing about it depends on the
+SteamOS identity shim.
+
+`spectrum` is a pure-Python analyser (Goertzel filter bank over a
+decimated signal, no numpy): about 55 frequency probes between 40 Hz and
+5.5 kHz, grouped into 16 log bands, roughly 0.5 ms of CPU per 20 ms chunk
+(≈2.5 % of one core while audio plays).
+
+Three groups of knobs shape how it looks, mirroring what WLED's audio
+reactive usermod exposes:
+
+| Setting | Effect |
+| --- | --- |
+| `spectrum_gain`, `spectrum_gamma` | Sensitivity and response curve |
+| `spectrum_agc` (`off`/`normal`/`vivid`/`lazy`) | Automatic gain control: each band is divided by its own slowly decaying peak, so quiet music still fills the strip |
+| `spectrum_attack`, `spectrum_release` | Rise fast, fall slow (0.05–1, higher = snappier) |
+| `audio_palette` (`spectrum`/`hue`/`ratio`) | Colors: fixed gradient by pitch, one hue rotating with the bass (the liveliest), or one color mixed from bass/mid/treble energy |
+| `beat_flash`, `beat_sensitivity` | Short global brightness pulse when the level jumps above its moving average |
+
+`beat_flash` applies to every audio mode, not just `spectrum`.
 
 There is no user setting for the capture account: the bridge **detects**
 the desktop session owner itself, from the live PipeWire/PulseAudio socket
@@ -415,7 +441,8 @@ newest frame, or blanks itself if Steam never published one.
 
 Both layers are disabled by default: they hide Steam's own effects while
 active. All settings live in `/etc/steamos-wled.conf` and are also
-editable from the desktop manager.
+editable from the desktop manager, whose *Temperature · Audio* tab
+exposes the VU mode, spectrum palette, auto gain and beat knobs below.
 
 ## One-click installation
 

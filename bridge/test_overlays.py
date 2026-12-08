@@ -36,6 +36,8 @@ from overlays import (
     SweepAnimation,
     blend_frames,
     parse_color,
+    apply_beat,
+    render_spectrum,
     render_temperature,
     render_vu,
     temperature_color,
@@ -415,11 +417,175 @@ class TestRenderers(unittest.TestCase):
         config.audio_mode = "pulse"
         pulsed = render_vu(6, config, 0.5, 0.5)
         self.assertEqual(len(set(pulsed)), 1)
+        self.assertTrue(all(max(pixel) > 0 for pixel in pulsed))
 
         config.audio_mode = "solid"
         config.audio_direction = "center"
         solid = render_vu(6, config, 1.0, 1.0)
         self.assertTrue(all(pixel == config.audio_solid_color for pixel in solid))
+
+    def test_pulse_mode_is_black_at_silence(self):
+        """The release hold must not flash a full-brightness solid color."""
+        config = OverlayConfig()
+        config.audio_mode = "pulse"
+        self.assertEqual(render_vu(6, config, 0.0, 0.0), [(0, 0, 0)] * 6)
+
+    def test_pulse_mode_scales_with_level(self):
+        config = OverlayConfig()
+        config.audio_mode = "pulse"
+        quiet = render_vu(4, config, 0.1, 0.1)
+        loud = render_vu(4, config, 0.8, 0.8)
+        self.assertLess(max(quiet[0]), max(loud[0]))
+
+
+class TestSpectrumRendering(unittest.TestCase):
+    def test_bands_map_left_to_right_and_stay_dark_when_quiet(self):
+        config = OverlayConfig()
+        config.audio_color_low = (0, 255, 0)
+        config.audio_color_high = (255, 0, 0)
+        levels = [0.0] * 16
+        levels[0] = 1.0
+        frame = render_spectrum(16, config, levels)
+        self.assertEqual(len(frame), 16)
+        self.assertTrue(any(max(pixel) > 0 for pixel in frame[:2]))
+        self.assertTrue(all(pixel == (0, 0, 0) for pixel in frame[3:]))
+
+    def test_colour_follows_frequency(self):
+        config = OverlayConfig()
+        config.audio_color_low = (0, 255, 0)
+        config.audio_color_high = (255, 0, 0)
+        frame = render_spectrum(8, config, [1.0] * 16)
+        self.assertGreater(frame[0][1], frame[-1][1])
+        self.assertGreater(frame[-1][0], frame[0][0])
+
+    def test_reverse_and_centre_directions(self):
+        config = OverlayConfig()
+        levels = [0.0] * 16
+        levels[0] = 1.0
+
+        config.audio_direction = "rtl"
+        reversed_frame = render_spectrum(8, config, levels)
+        self.assertTrue(any(max(pixel) > 0 for pixel in reversed_frame[-2:]))
+
+        config.audio_direction = "center"
+        centred = render_spectrum(8, config, [1.0] * 16)
+        self.assertTrue(any(max(pixel) > 0 for pixel in centred))
+
+    def test_empty_spectrum_is_black(self):
+        config = OverlayConfig()
+        self.assertEqual(render_spectrum(6, config, []), [(0, 0, 0)] * 6)
+
+    def test_gain_and_gamma_shape_the_output(self):
+        config = OverlayConfig()
+        config.audio_color_low = (255, 255, 255)
+        config.audio_color_high = (255, 255, 255)
+        levels = [0.5] * 16
+        plain = render_spectrum(4, config, levels)[0][0]
+        config.spectrum_gain = 2.0
+        brighter = render_spectrum(4, config, levels)[0][0]
+        config.spectrum_gain = 1.0
+        config.spectrum_gamma = 2.0
+        darker = render_spectrum(4, config, levels)[0][0]
+        self.assertLess(plain, brighter)
+        self.assertGreater(plain, darker)
+
+    def test_manager_renders_spectrum_mode(self):
+        config = OverlayConfig()
+        config.audio_enabled = True
+        config.audio_mode = "spectrum"
+        config.audio_release = 0.0
+        manager = OverlayManager(8, config, clock=lambda: 0.0)
+        manager.update_audio(0.8, 0.9, now=0.0, spectrum=[1.0] * 16)
+        frame = manager.compose(now=0.0)
+        self.assertEqual(len(frame), 8)
+        self.assertTrue(any(max(pixel) > 0 for pixel in frame))
+
+    def test_hue_palette_colours_differ_along_the_strip(self):
+        config = OverlayConfig()
+        config.audio_palette = "hue"
+        frame = render_spectrum(8, config, [1.0] * 16, hue_phase=0.0)
+        self.assertGreater(len(set(frame)), 1)
+
+    def test_ratio_palette_mixes_bass_mid_treble(self):
+        config = OverlayConfig()
+        config.audio_palette = "ratio"
+        spectrum = [0.0] * 16
+        spectrum[0] = 1.0     # bass only
+        frame = render_spectrum(8, config, spectrum)
+        self.assertGreater(frame[0][0], 0)   # red channel from bass
+        self.assertEqual(frame[0][1], 0)
+        self.assertEqual(frame[0][2], 0)
+
+        spectrum = [0.0] * 16
+        spectrum[-1] = 1.0    # treble only
+        frame = render_spectrum(8, config, spectrum)
+        self.assertEqual(frame[-1][0], 0)
+        self.assertGreater(frame[-1][2], 0)
+
+    def test_palette_choice_falls_back_to_spectrum(self):
+        config = OverlayConfig.from_mapping({"audio_palette": "sideways"})
+        self.assertEqual(config.audio_palette, "spectrum")
+
+    def test_spectrum_settings_are_read_from_the_config(self):
+        config = OverlayConfig.from_mapping({
+            "spectrum_agc": "Vivid",
+            "spectrum_attack": "0.9",
+            "spectrum_release": "0.1",
+            "beat_flash": "off",
+            "beat_sensitivity": "1.8",
+        })
+        self.assertEqual(config.spectrum_agc, "vivid")
+        self.assertAlmostEqual(config.spectrum_attack, 0.9)
+        self.assertAlmostEqual(config.spectrum_release, 0.1)
+        self.assertFalse(config.beat_flash)
+        self.assertAlmostEqual(config.beat_sensitivity, 1.8)
+
+    def test_out_of_range_spectrum_settings_are_clamped(self):
+        config = OverlayConfig.from_mapping({
+            "spectrum_agc": "turbo",
+            "spectrum_attack": "7",
+            "beat_sensitivity": "0.2",
+        })
+        self.assertEqual(config.spectrum_agc, "normal")
+        self.assertAlmostEqual(config.spectrum_attack, 1.0)
+        self.assertAlmostEqual(config.beat_sensitivity, 1.05)
+
+    def test_beat_brightens_then_decays(self):
+        config = OverlayConfig()
+        config.audio_enabled = True
+        config.audio_mode = "spectrum"
+        config.audio_release = 10.0
+        config.audio_threshold = 0.0
+        now = [10.0]
+        manager = OverlayManager(8, config, clock=lambda: now[0])
+        manager.update_audio(0.8, 0.9, now=now[0], spectrum=[0.5] * 16,
+                             beat=1.0)
+        bright = manager.compose(now=now[0])
+        now[0] = 10.4
+        dim = manager.compose(now=now[0])
+        self.assertGreater(sum(max(p) for p in bright), sum(max(p) for p in dim))
+
+    def test_beat_expires_completely(self):
+        config = OverlayConfig()
+        config.audio_enabled = True
+        config.audio_mode = "spectrum"
+        config.audio_release = 10.0
+        config.audio_threshold = 0.0
+        now = [0.0]
+        manager = OverlayManager(8, config, clock=lambda: now[0])
+        manager.update_audio(0.8, 0.9, now=0.0, spectrum=[0.5] * 16, beat=1.0)
+        now[0] = 2.0
+        reference = OverlayManager(8, config, clock=lambda: now[0])
+        reference.update_audio(0.8, 0.9, now=0.0, spectrum=[0.5] * 16)
+        self.assertEqual(manager.compose(now=now[0]),
+                         reference.compose(now=now[0]))
+
+    def test_apply_beat_scales_and_clamps(self):
+        self.assertEqual(apply_beat([(100, 0, 0)], 1.0), [(190, 0, 0)])
+        self.assertEqual(apply_beat([(250, 250, 250)], 1.0),
+                         [(255, 255, 255)])
+        self.assertEqual(apply_beat([(10, 10, 10)], 0.0), [(10, 10, 10)])
+        self.assertEqual(apply_beat([], 1.0), [])
 
 
 class RecordingFanout(object):

@@ -138,6 +138,14 @@ OVERLAY_DEFAULTS = {
     "audio_color_low": "0,255,0",
     "audio_color_high": "255,0,0",
     "audio_solid_color": "0,174,239",
+    "spectrum_gain": "1.0",
+    "spectrum_gamma": "0.8",
+    "audio_palette": "spectrum",
+    "spectrum_agc": "normal",
+    "spectrum_attack": "0.7",
+    "spectrum_release": "0.25",
+    "beat_flash": "true",
+    "beat_sensitivity": "1.35",
 }
 
 # Wiring for the event sources; kept separate from the layer settings
@@ -972,7 +980,15 @@ def _start_event_sources(overlays, event_config, wled_host):
     if overlays.config.temp_enabled:
         sources.append(TemperatureMonitor(overlays).start())
     if overlays.config.audio_enabled:
-        sources.append(AudioMonitor(overlays).start())
+        sources.append(AudioMonitor(
+            overlays,
+            spectrum=overlays.config.audio_mode == "spectrum",
+            agc=overlays.config.spectrum_agc,
+            attack=overlays.config.spectrum_attack,
+            release=overlays.config.spectrum_release,
+            beat_flash=overlays.config.beat_flash,
+            beat_sensitivity=overlays.config.beat_sensitivity,
+        ).start())
 
     if _config_bool(event_config.get("event_socket_enabled"), True):
         path = event_config.get("event_socket") or DEFAULT_SOCKET
