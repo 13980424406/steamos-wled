@@ -475,6 +475,36 @@ class TestRoutedSenderIntegration(unittest.TestCase):
         plain.send_rgb([(1, 2, 3)] * 17)
         self.assertEqual(plain.fanout.frames, [[(1, 2, 3)] * 4])
 
+    def test_renderer_output_does_not_become_the_base_frame(self):
+        """A renderer's animated frame is not something Steam published."""
+        self.sender.send_rgb([(200, 0, 0)] * 17)
+        self.sender.send_rendered([(0, 0, 255)] * 17)
+        self.assertEqual(self.manager.base, [(200, 0, 0)] * 4)
+        self.assertEqual(self.fanout.frames[-1], [(0, 0, 255)] * 4)
+
+    def test_renderer_output_cannot_wake_a_suspended_strip(self):
+        """An effect renderer keeps sending while the machine sleeps."""
+        self.manager.trigger(EVENT_SUSPEND, now=0.0)
+        self.now[0] = 2.0
+        self.assertEqual(self.manager.compose(), [(0, 0, 0)] * 4)
+
+        # The breath/rainbow thread keeps posting frames every 25 ms.
+        for step in range(1, 200):
+            self.now[0] = 2.0 + step * 0.025
+            self.sender.send_rendered([(0, 255, 0)] * 17)
+        self.assertTrue(self.manager.blackout,
+                        "renderer frames released the blackout")
+        self.assertEqual(self.fanout.frames[-1], [(0, 0, 0)] * 4)
+
+    def test_real_frames_still_wake_the_strip(self):
+        self.manager.trigger(EVENT_SUSPEND, now=0.0)
+        self.now[0] = 2.0
+        self.manager.compose()
+        self.now[0] = 4.0
+        self.sender.send_rgb([(0, 0, 200)] * 17)
+        self.assertFalse(self.manager.blackout)
+        self.assertEqual(self.fanout.frames[-1], [(0, 0, 200)] * 4)
+
 
 if __name__ == "__main__":
     unittest.main()

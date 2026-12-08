@@ -147,17 +147,25 @@ if [[ $EUID -ne 0 ]]; then
 	exit 1
 fi
 
-# Unattended upgrades reuse the working address from the previous install
-# rather than demanding --wled again.
-if [[ "$NO_PROMPT" == "1" && "$WLED_HOST_SET" == "0" &&
-	"$OUTPUT_MODE" != "usb" && -f /etc/steamos-wled.conf ]]; then
-	SAVED_WLED_HOST="$(config_wled_host /etc/steamos-wled.conf 2>/dev/null || true)"
-	if [[ -n "$SAVED_WLED_HOST" ]]; then
-		WLED_HOST="$SAVED_WLED_HOST"
-		WLED_HOST_SET=1
-		echo "Reusing the WLED address from the existing configuration: $WLED_HOST"
-	fi
-fi
+CONFIG_FILE="/etc/steamos-wled.conf"
+CONFIG_EXISTED=0
+[[ -f "$CONFIG_FILE" ]] && CONFIG_EXISTED=1
+
+# A reinstall is required after every SteamOS update, and the settings
+# that matter (LED count, output mode, serial device) may only ever have
+# been changed in the desktop manager. Inherit every value the command
+# line did not override, so pressing Enter through the prompts - or
+# running with --no-prompt - reproduces the working setup instead of
+# silently resetting it to the hardcoded defaults.
+inherit_setting "$CONFIG_FILE" OUTPUT_MODE output_mode "$OUTPUT_MODE_SET"
+inherit_setting "$CONFIG_FILE" WLED_HOST wled_host "$WLED_HOST_SET"
+inherit_setting "$CONFIG_FILE" WLED_PORT wled_port "$WLED_PORT_SET"
+inherit_setting "$CONFIG_FILE" NUM_LEDS num_leds "$NUM_LEDS_SET"
+inherit_setting "$CONFIG_FILE" USB_DEVICE usb_serial_device "$USB_DEVICE_SET"
+inherit_setting "$CONFIG_FILE" USB_BAUD usb_serial_baud "$USB_BAUD_SET"
+inherit_setting "$CONFIG_FILE" USB_PROTOCOL usb_serial_protocol "$USB_PROTOCOL_SET"
+OUTPUT_MODE="${OUTPUT_MODE,,}"
+USB_PROTOCOL="${USB_PROTOCOL,,}"
 
 PREFLIGHT_MODE="$OUTPUT_MODE"
 PREFLIGHT_HOST="$WLED_HOST"
@@ -384,6 +392,33 @@ gui_dependencies_ready ||
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
+DESK_USER="${SUDO_USER:-}"
+if [[ -z "$DESK_USER" || "$DESK_USER" == "root" ]]; then
+	DESK_USER="$(awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /nologin|false/ { print $1; exit }' /etc/passwd)"
+fi
+
+# The installer manages one per-user autostart file; read its current
+# state so a reinstall does not silently re-enable something the user
+# turned off in the manager.
+autostart_file() {
+	local entry home
+	[[ -n "$DESK_USER" ]] || return 1
+	entry="$(getent passwd "$DESK_USER" 2>/dev/null)" || return 1
+	home="$(cut -d: -f6 <<< "$entry")"
+	[[ -n "$home" ]] || return 1
+	printf '%s\n' "$home/.config/autostart/steam-steamos-wled.desktop"
+}
+
+if [[ "$STEAM_AUTOSTART_SET" == "0" && "$CONFIG_EXISTED" == "1" ]]; then
+	if AUTOSTART_FILE="$(autostart_file)"; then
+		if autostart_entry_managed "$AUTOSTART_FILE"; then
+			STEAM_AUTOSTART=1
+		else
+			STEAM_AUTOSTART=0
+		fi
+	fi
+fi
+
 if [[ "$IS_STEAMOS" == "1" ]]; then
 	STEAM_AUTOSTART=0
 fi
@@ -447,9 +482,12 @@ if [[ "$NO_PROMPT" == "0" && -t 0 ]]; then
 	fi
 
 	if [[ "$STEAM_AUTOSTART_SET" == "0" && "$IS_STEAMOS" == "0" ]]; then
-		read -rp "Start Steam automatically when you log in? [Y/n]: " INPUT
+		AUTOSTART_HINT="Y/n"
+		[[ "$STEAM_AUTOSTART" == "0" ]] && AUTOSTART_HINT="y/N"
+		read -rp "Start Steam automatically when you log in? [$AUTOSTART_HINT]: " INPUT
 		case "${INPUT,,}" in
-			""|y|yes) STEAM_AUTOSTART=1 ;;
+			"") ;;
+			y|yes) STEAM_AUTOSTART=1 ;;
 			n|no) STEAM_AUTOSTART=0 ;;
 			*) echo "Please answer y or n."; exit 1 ;;
 		esac
@@ -461,17 +499,60 @@ validate_installer_settings \
 	"$OUTPUT_MODE" "$WLED_HOST" "$WLED_PORT" "$NUM_LEDS" \
 	"$USB_DEVICE" "$USB_BAUD" "$USB_PROTOCOL" || exit 1
 
+WLED_REACHABLE=""
 if [[ "$OUTPUT_MODE" != "usb" && -n "$WLED_HOST" ]]; then
 	if wled_probe_hosts "$WLED_HOST" | grep -qxF -- "$WLED_HOST"; then
-		echo "WLED device confirmed at $WLED_HOST."
+		WLED_REACHABLE=1
 	else
-		echo "WARNING: No WLED answered at $WLED_HOST (/json/info). Continuing anyway."
+		WLED_REACHABLE=0
+		[[ "$NO_PROMPT" == "1" ]] &&
+			echo "WARNING: No WLED answered at $WLED_HOST (/json/info). Continuing anyway."
 	fi
 fi
 
-DESK_USER="${SUDO_USER:-}"
-if [[ -z "$DESK_USER" || "$DESK_USER" == "root" ]]; then
-	DESK_USER="$(awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /nologin|false/ { print $1; exit }' /etc/passwd)"
+# Show the values that will actually be written - including the ones
+# inherited from the existing configuration - and require confirmation.
+# This is what turns "pressed Enter and lost the LED count" into a
+# visible, reversible decision.
+print_config_summary() {
+	echo "  Output mode    : $OUTPUT_MODE"
+	if [[ "$OUTPUT_MODE" != "usb" ]]; then
+		echo "  WLED device    : ${WLED_HOST}:${WLED_PORT}"
+		case "$WLED_REACHABLE" in
+			1) echo "  WLED check     : answered /json/info" ;;
+			0) echo "  WLED check     : no answer (continuing anyway)" ;;
+		esac
+	fi
+	if [[ "$OUTPUT_MODE" != "wled" ]]; then
+		echo "  USB serial     : ${USB_DEVICE} (${USB_BAUD} baud, ${USB_PROTOCOL})"
+	fi
+	echo "  Physical LEDs  : $NUM_LEDS"
+	if [[ "$IS_STEAMOS" == "0" ]]; then
+		if [[ "$STEAM_AUTOSTART" == "1" ]]; then
+			echo "  Steam autostart: yes"
+		else
+			echo "  Steam autostart: no"
+		fi
+	fi
+}
+
+if [[ "$NO_PROMPT" == "0" && -t 0 ]]; then
+	echo ""
+	echo "======================================"
+	echo "  Configuration to apply"
+	echo "======================================"
+	print_config_summary
+	if [[ "$CONFIG_EXISTED" == "1" ]]; then
+		echo "  (values pre-filled from $CONFIG_FILE; Enter keeps them)"
+	fi
+	read -rp "Apply these settings? [Y/n]: " INPUT
+	case "${INPUT,,}" in
+		""|y|yes) ;;
+		*)
+			echo "Aborted - nothing was changed."
+			exit 1
+			;;
+	esac
 fi
 
 # ---------------------------------------------------------------------------
@@ -671,6 +752,12 @@ install -D -m644 "$HERE/kernel/99-steamos-wled.rules" \
 udevadm control --reload-rules 2>/dev/null || true
 
 CONFIG_TMP="$(mktemp /etc/.steamos-wled.conf.XXXXXX)"
+# Start from the current file so re-running the installer (which the
+# SteamOS update path requires) preserves settings that only the manager
+# or a manual edit changes, such as the overlay policy and audio overlay.
+if [[ -f /etc/steamos-wled.conf ]]; then
+	cp /etc/steamos-wled.conf "$CONFIG_TMP"
+fi
 write_bridge_config "$CONFIG_TMP" "$OUTPUT_MODE" "$WLED_HOST" \
 	"$WLED_PORT" "$NUM_LEDS" "$USB_DEVICE" "$USB_BAUD" "$USB_PROTOCOL"
 chmod 644 "$CONFIG_TMP"

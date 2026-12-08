@@ -29,8 +29,10 @@ sudo ./install.sh
 5. 物理 LED 数量。
 6. 在非 SteamOS 系统上，询问是否启用 Steam 桌面自启动。
 
-每项都可按 Enter 接受显示的默认值。安装流程已在 Bazzite、CachyOS
-和 Nobara 上实测通过。
+每项都可按 Enter 接受显示的默认值。**重装时所有默认值都取自现有的
+`/etc/steamos-wled.conf`**，因此一路回车即可复现当前可用的配置，不会被打回
+内置默认值。在写入任何文件之前，安装器会打印最终生效的配置（包括继承来的
+值、WLED 可达性检查结果和自启动选择）并要求确认。
 
 > **权限提示：** 当前安装的 udev 规则允许本机所有用户写入 LED 控制属性。
 > 在多人共用的系统上安装前，请先阅读[默认权限](#默认权限)说明。
@@ -299,9 +301,12 @@ printf 'achievement' | socat - UNIX-SENDTO:/run/steamos-wled/events.sock
 `temp_indicator_leds` 可把指示限制在前 N 颗灯珠（`0` 表示整条）。
 
 `audio_overlay` 通过 `pw-record` 捕获默认 PipeWire 输出并显示 VU 表
-（`gradient`、`solid`、`pulse`；方向 `ltr`、`rtl`、`center`）。服务以 root
-运行时，需要把 `audio_user` 设为桌面用户，捕获才能进入该用户的会话；否则
-音频层保持关闭。
+（`gradient`、`solid`、`pulse`；方向 `ltr`、`rtl`、`center`）。这项没有
+用户配置项：桥接程序会**自动识别**桌面会话所有者——依据
+`/run/user/<uid>` 下的 PipeWire/PulseAudio 套接字，多个候选时用 logind
+的活动图形会话消歧——并在每 5 秒的重试中重新识别，因此稍后登录或切换
+用户都无需重启服务。sink 会先用 `wpctl` 解析成节点 id，`wpctl` 不可用时
+回退到 `@DEFAULT_AUDIO_SINK@`。
 
 两者默认关闭，因为激活期间会遮住 Steam 自身效果。所有设置位于
 `/etc/steamos-wled.conf`，也可以在桌面管理器中修改。
@@ -371,13 +376,17 @@ sudo ./install.sh --no-prompt \
   --num-leds 64
 ```
 
-使用 `--no-prompt` 且未提供 `--wled` 时，升级会沿用已有的
-`/etc/steamos-wled.conf`。如需完全非交互地自动发现控制器，加上
-`--discover-wled`；安装器会扫描本地网段，没有设备响应时给出明确错误：
+使用 `--no-prompt` 时，命令行未指定的值会从现有的
+`/etc/steamos-wled.conf` 读取；只有全新安装且缺少必需值才会失败。如需完全
+非交互地自动发现控制器，加上 `--discover-wled`；安装器会扫描本地网段，
+没有设备响应时给出明确错误：
 
 ```sh
 sudo ./install.sh --no-prompt --discover-wled --num-leds 64
 ```
+
+命令行选项主要面向脚本安装和测试；日常使用推荐交互方式，现有配置会自动
+填入每一个提示。
 
 ### Steam 兼容启动器与自启动
 
@@ -396,10 +405,11 @@ sudo ./install.sh --no-prompt --discover-wled --num-leds 64
 桌面用户在 `~/.local/share/applications` 创建快捷方式覆盖项，使其改用
 兼容启动器；不会修改系统软件包的快捷方式文件，卸载时会恢复或移除此覆盖项。
 
-安装器默认会询问是否在桌面登录时自动启动 Steam（默认启用）；可用
+安装器默认会询问是否在桌面登录时自动启动 Steam（全新安装默认启用）；可用
 `--no-steam-autostart` 禁用，或用 `--steam-autostart` 无提示启用。
-自动启动会打开 Steam 主窗口，而不是静默启动到托盘。原生 Steam 不存在时
-会跳过兼容启动器。SteamOS 跳过桌面启动器和自动启动设置。
+重装时该提示的默认值取自现有自启动文件的实际状态，因此之前关掉的不会被
+重新打开。自动启动会打开 Steam 主窗口，而不是静默启动到托盘。原生 Steam
+不存在时会跳过兼容启动器。SteamOS 跳过桌面启动器和自动启动设置。
 
 ### 桌面配置工具
 

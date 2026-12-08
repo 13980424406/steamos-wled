@@ -52,18 +52,59 @@ validate_installer_settings() {
 	esac
 }
 
+# True when a desktop entry launches Steam through the compatibility
+# launcher (i.e. this project owns that autostart).
+autostart_entry_managed() {
+	local file="$1"
+	[[ -f "$file" ]] &&
+		grep -Eq '^Exec=/usr/local/bin/steam-steamos-wled([[:space:]]|$)' "$file"
+}
+
+# Set a shell variable from an existing config file unless the command
+# line already provided it. Usage: inherit_setting FILE VAR KEY EXPLICIT
+inherit_setting() {
+	local config="$1" variable="$2" key="$3" explicit="${4:-0}" saved
+	[[ "$explicit" == "1" ]] && return 0
+	saved="$(config_setting "$config" "$key" 2>/dev/null || true)"
+	[[ -n "$saved" ]] || return 0
+	printf -v "$variable" '%s' "$saved"
+}
+
 write_bridge_config() {
 	local path="$1" output_mode="$2" host="$3" port="$4" led_count="$5"
 	local device="$6" baud="$7" protocol="$8"
 	python3 - "$BRIDGE_CONFIG_TEMPLATE" "$path" "$output_mode" "$host" \
 		"$port" "$led_count" "$device" "$baud" "$protocol" <<'PY'
 import configparser
+import os
 import sys
+
+
+def read_tolerant(path):
+    """Decode a config file saved on any platform (UTF-16, GBK, UTF-8)."""
+    raw = open(path, "rb").read()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
+
 
 template, target, *values = sys.argv[1:]
 config = configparser.ConfigParser(interpolation=None)
 with open(template, encoding="utf-8") as source:
     config.read_file(source)
+# Reinstalling over an existing config keeps its extra keys instead of
+# resetting everything to the template; the values passed below still
+# win for the settings being applied.
+if os.path.exists(target):
+    config.read_string(read_tolerant(target), source=target)
 keys = (
     "output_mode",
     "wled_host",
@@ -93,20 +134,31 @@ WLED_PROBE_WORKERS=64
 
 config_wled_host() {
 	local path="$1"
+	config_setting "$path" wled_host
+}
+
+# Print one value from an existing bridge config, or nothing.
+# Tolerates a file saved on another OS (UTF-16 BOM, GBK code page).
+config_setting() {
+	local path="$1" key="$2"
 	[[ -f "$path" ]] || return 0
-	python3 - "$path" <<'PY'
+	python3 - "$path" "$key" <<'PY'
 import configparser
 import sys
 
+path, key = sys.argv[1], sys.argv[2]
 parser = configparser.ConfigParser(interpolation=None)
 try:
-    with open(sys.argv[1], encoding="utf-8") as source:
-        parser.read_file(source)
-    host = parser.get("steamos-wled", "wled_host").strip()
+    raw = open(path, "rb").read()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("gb18030", "replace")
+    parser.read_string(text)
+    value = parser.get("steamos-wled", key).strip()
 except (OSError, configparser.Error):
     raise SystemExit(0)
-if host:
-    print(host)
+print(value)
 PY
 }
 

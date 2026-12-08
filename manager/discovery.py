@@ -10,7 +10,6 @@ Kept free of Tk so it can be tested headlessly.
 """
 
 import json
-import os
 import subprocess
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor

@@ -126,6 +126,13 @@ write_bridge_config "$saved_config" wled "$FAKE" 21324 17 \
 [[ -z "$(discover_wled_hosts "$TEST_ROOT/absent.conf")" ]] ||
 	fail "discover_wled_hosts invented a device"
 
+# --- audio session detection ----------------------------------------------
+audio_config="$TEST_ROOT/audio.conf"
+write_bridge_config "$audio_config" wled "$FAKE" 21324 17 \
+	/dev/ttyACM0 115200 adalight
+grep -qi '^audio_user' "$audio_config" &&
+	fail "write_bridge_config still writes audio_user"
+
 [[ "$(WLED_LOCAL_ADDRESS=10.1.2.3 wled_subnet_candidates | wc -l)" == "253" ]] ||
 	fail "wled_subnet_candidates did not cover the local /24"
 if WLED_LOCAL_ADDRESS=10.1.2.3 wled_subnet_candidates | grep -qxF "10.1.2.3"; then
@@ -133,6 +140,122 @@ if WLED_LOCAL_ADDRESS=10.1.2.3 wled_subnet_candidates | grep -qxF "10.1.2.3"; th
 fi
 [[ -z "$(WLED_LOCAL_ADDRESS=not-an-ip wled_subnet_candidates)" ]] ||
 	fail "wled_subnet_candidates accepted a non-address"
+
+# --- config_setting is the source of reinstall defaults -------------------
+setting_conf="$TEST_ROOT/setting.conf"
+cat > "$setting_conf" <<'EOF'
+[steamos-wled]
+output_mode = usb
+wled_host = 10.0.0.7
+num_leds = 64
+usb_serial_device = /dev/ttyUSB0
+usb_serial_baud = 921600
+usb_serial_protocol = json
+EOF
+[[ "$(config_setting "$setting_conf" num_leds)" == "64" ]] ||
+	fail "config_setting did not read num_leds"
+[[ "$(config_setting "$setting_conf" usb_serial_protocol)" == "json" ]] ||
+	fail "config_setting did not read the serial protocol"
+[[ "$(config_wled_host "$setting_conf")" == "10.0.0.7" ]] ||
+	fail "config_wled_host regressed"
+[[ -z "$(config_setting "$setting_conf" no_such_key)" ]] ||
+	fail "config_setting invented a value"
+[[ -z "$(config_setting "$TEST_ROOT/missing.conf" num_leds)" ]] ||
+	fail "config_setting read a missing file"
+
+gbk_setting="$TEST_ROOT/setting-gbk.conf"
+python3 - "$gbk_setting" <<'PY'
+import sys
+
+open(sys.argv[1], "wb").write(
+    "[steamos-wled]\n# 中文注释\nnum_leds = 48\n".encode("gb18030"))
+PY
+[[ "$(config_setting "$gbk_setting" num_leds)" == "48" ]] ||
+	fail "config_setting failed on a GBK config"
+
+# --- reinstall inherits every unset value --------------------------------
+OUTPUT_MODE="wled"
+NUM_LEDS="17"
+USB_DEVICE="/dev/ttyACM0"
+inherit_setting "$setting_conf" OUTPUT_MODE output_mode 0
+inherit_setting "$setting_conf" NUM_LEDS num_leds 0
+inherit_setting "$setting_conf" USB_DEVICE usb_serial_device 0
+[[ "$OUTPUT_MODE" == "usb" ]] || fail "output mode was not inherited"
+[[ "$NUM_LEDS" == "64" ]] || fail "LED count was not inherited"
+[[ "$USB_DEVICE" == "/dev/ttyUSB0" ]] || fail "USB device was not inherited"
+
+# An explicit command-line value must win over the file.
+NUM_LEDS="17"
+inherit_setting "$setting_conf" NUM_LEDS num_leds 1
+[[ "$NUM_LEDS" == "17" ]] || fail "explicit --num-leds was overridden"
+
+# A fresh install (no config) keeps the built-in defaults.
+NUM_LEDS="17"
+inherit_setting "$TEST_ROOT/missing.conf" NUM_LEDS num_leds 0
+[[ "$NUM_LEDS" == "17" ]] || fail "missing config changed the default"
+
+# --- autostart state is read back on reinstall ---------------------------
+autostart_entry="$TEST_ROOT/steam-steamos-wled.desktop"
+cat > "$autostart_entry" <<'EOF'
+[Desktop Entry]
+Type=Application
+Exec=/usr/local/bin/steam-steamos-wled
+X-SteamOS-WLED-Managed=true
+EOF
+autostart_entry_managed "$autostart_entry" ||
+	fail "a managed autostart entry was not recognised"
+
+cat > "$autostart_entry" <<'EOF'
+[Desktop Entry]
+Type=Application
+Exec=/usr/bin/steam %U
+EOF
+if autostart_entry_managed "$autostart_entry"; then
+	fail "an unrelated Steam entry was treated as managed"
+fi
+if autostart_entry_managed "$TEST_ROOT/absent.desktop"; then
+	fail "a missing autostart file was treated as managed"
+fi
+
+# --- reinstalling keeps settings only the manager changes -----------------
+kept_config="$TEST_ROOT/kept.conf"
+cat > "$kept_config" <<'EOF'
+[steamos-wled]
+output_mode = usb
+wled_host = old
+audio_overlay = true
+overlay_mode = blend
+overlay_blend = 0.4
+EOF
+write_bridge_config "$kept_config" wled 10.0.0.5 21324 17 \
+	/dev/ttyACM0 115200 adalight
+PYTHONPATH="$ROOT/bridge" python3 - "$kept_config" <<'PY'
+import sys
+
+from steamos_wled_bridge import load_config
+
+settings = load_config(sys.argv[1])
+# Command-line values still win...
+assert settings["output_mode"] == "wled", settings["output_mode"]
+assert settings["wled_host"] == "10.0.0.5", settings["wled_host"]
+# ...but overlay settings the installer knows nothing about survive.
+assert settings["overlay"]["audio_overlay"] == "true", settings["overlay"]
+assert settings["overlay"]["overlay_mode"] == "blend", settings["overlay"]
+assert settings["overlay"]["overlay_blend"] == "0.4", settings["overlay"]
+PY
+
+# A config written by Windows (GBK) must not break the merge.
+gbk_config="$TEST_ROOT/gbk.conf"
+python3 - "$gbk_config" <<'PY'
+import sys
+
+text = "[steamos-wled]\n# 中文注释\naudio_overlay = true\n"
+open(sys.argv[1], "wb").write(text.encode("gb18030"))
+PY
+write_bridge_config "$gbk_config" wled 10.0.0.6 21324 17 \
+	/dev/ttyACM0 115200 adalight
+[[ "$(config_wled_host "$gbk_config")" == "10.0.0.6" ]] ||
+	fail "GBK config merge lost the host"
 
 # --- Interactive prompt contract -----------------------------------------
 # The installer captures prompt_wled_host with $(...). Only the address

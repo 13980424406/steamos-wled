@@ -807,8 +807,13 @@ class OverlayManager(object):
             return blend_frames(base, overlay, config.blend)
         return overlay
 
-    def compose(self, now=None):
-        """Return the pixels to output for this instant."""
+    def compose(self, now=None, fallback=None):
+        """Return the pixels to output for this instant.
+
+        ``fallback`` is what to show when no overlay owns the strip. The
+        effect renderers pass their own animated frame; the frame loop
+        passes nothing so the last Steam frame is used.
+        """
         now = self.now(now)
         layer = self._top_layer(now)
         if layer is not None and layer.kind == "event":
@@ -824,6 +829,8 @@ class OverlayManager(object):
             return [BLACK] * max(self.num_leds, 0)
         if layer is None:
             self._governing = GOVERNING_STEAM
+            if fallback is not None:
+                return list(fallback)
             return self.base
         self._governing = layer.name
         return self._apply_policy(self._render_layer(layer, now), now)

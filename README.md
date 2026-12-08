@@ -28,8 +28,13 @@ In an interactive terminal, it asks for settings in this order:
 5. Physical LED count.
 6. Steam desktop autostart on non-SteamOS systems.
 
-Press Enter at a prompt to accept its displayed default. The install flow
-has been tested successfully on Bazzite, CachyOS, and Nobara.
+Press Enter at a prompt to accept its displayed default. **On a
+reinstall every default comes from the existing
+`/etc/steamos-wled.conf`**, so pressing Enter through the prompts
+reproduces the current working setup instead of resetting it to the
+built-in defaults. Before anything is written, the installer prints the
+resulting configuration (including inherited values, the WLED
+reachability check, and the autostart choice) and asks for confirmation.
 
 > **Permissions:** the installed udev rule currently allows all local
 > users to write LED controls. See [Permissions](#permissions-root-only-by-default)
@@ -390,9 +395,13 @@ N pixels (`0` = whole strip).
 
 `audio_overlay` captures the default PipeWire sink with `pw-record` and
 shows a VU meter (`gradient`, `solid`, or `pulse`; `ltr`, `rtl`, or
-`center`). Because the service runs as root, set `audio_user` to the
-desktop account so capture runs inside that user's session; otherwise
-capture is unavailable and the layer stays off.
+`center`). There is no user setting for this: the bridge **detects** the
+desktop session owner itself, from the live PipeWire/PulseAudio socket in
+`/run/user/<uid>` (disambiguated by logind's active graphical session),
+and re-detects it on every 5-second retry so a late login or a user
+switch is picked up without restarting the service. The sink is resolved
+with `wpctl` to a node id, falling back to `@DEFAULT_AUDIO_SINK@` when
+`wpctl` is unavailable.
 
 Both layers are disabled by default: they hide Steam's own effects while
 active. All settings live in `/etc/steamos-wled.conf` and are also
@@ -472,15 +481,19 @@ sudo ./install.sh --no-prompt \
   --num-leds 64
 ```
 
-With `--no-prompt` and no `--wled`, an existing
-`/etc/steamos-wled.conf` supplies the address on upgrades. To discover a
-controller without interaction, add `--discover-wled`; the installer
-scans the local network and fails with a clear message when nothing
-answers:
+With `--no-prompt`, any value not given on the command line is taken
+from the existing `/etc/steamos-wled.conf`; only a fresh install with
+missing required values fails. To discover a controller without
+interaction, add `--discover-wled`; the installer scans the local
+network and fails with a clear message when nothing answers:
 
 ```sh
 sudo ./install.sh --no-prompt --discover-wled --num-leds 64
 ```
+
+Command-line options exist for scripted installs and tests; interactive
+use is the supported default, and an existing configuration fills in
+every prompt.
 
 ### Steam compatibility and startup
 
@@ -502,9 +515,11 @@ Steam desktop shortcut under `~/.local/share/applications` when the system
 shortcut launches `/usr/bin/steam` directly. System package files are left
 untouched, and uninstall restores or removes the user override.
 It also offers to add Steam to the detected desktop user's autostart
-(enabled by default); use `--no-steam-autostart` to opt out or
-`--steam-autostart` to enable it without prompting. SteamOS skips the
-launcher and autostart. The installer disables the previous
+(enabled by default on a fresh install); use `--no-steam-autostart` to opt
+out or `--steam-autostart` to enable it without prompting. On a reinstall
+the prompt defaults to the current state of that autostart file, so a
+setting you turned off stays off. SteamOS skips the launcher and
+autostart. The installer disables the previous
 `steamos-led-wled` and `leds-valve-shim` services when present to prevent
 duplicate Valve LED devices.
 

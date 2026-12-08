@@ -147,7 +147,6 @@ EVENT_DEFAULTS = {
     "event_socket_enabled": "true",
     "notify_only_steam": "true",
     "wled_power_control": "false",
-    "audio_user": "",
 }
 
 
@@ -252,6 +251,11 @@ class RoutedSender:
     recorded as the base frame and replaced by the composed one, so a
     notification, a lifecycle animation, or a temperature/audio layer
     can temporarily own the strip without the writers ever knowing.
+
+    ``send_rendered`` exists for the effect renderers: their frames are
+    our own animation, not something Steam published, so they must not
+    overwrite the base frame nor be mistaken for proof that the machine
+    woke up (a breath renderer keeps posting frames while it sleeps).
     """
 
     def __init__(self, fanout, output_leds, overlays=None):
@@ -260,12 +264,23 @@ class RoutedSender:
         self.overlays = overlays
 
     def send_rgb(self, rgb):
+        """A frame written by Steam: becomes the base, then compose."""
         pixels = remap_rgb(rgb, self.output_leds)
         if self.overlays is None:
             self.fanout.send_pixels(pixels)
             return
         self.overlays.set_base(pixels)
         frame = self.overlays.compose()
+        if frame is not None:
+            self.fanout.send_pixels(frame)
+
+    def send_rendered(self, rgb):
+        """A frame produced by an effect renderer: compose only."""
+        pixels = remap_rgb(rgb, self.output_leds)
+        if self.overlays is None:
+            self.fanout.send_pixels(pixels)
+            return
+        frame = self.overlays.compose(fallback=pixels)
         if frame is not None:
             self.fanout.send_pixels(frame)
 
@@ -309,17 +324,24 @@ class OverlayTicker:
             self._thread.join(timeout)
 
     def _run(self):
+        failures = 0
         while not self._stop.wait(self.interval):
             try:
                 governing = self.overlays.governing()
                 if governing == GOVERNING_STEAM and not self._was_overlay:
+                    failures = 0
                     continue
                 self._was_overlay = governing != GOVERNING_STEAM
                 frame = self.overlays.compose()
                 if frame is not None:
                     self.sender.send_output(frame)
+                failures = 0
             except Exception as exc:  # never take the bridge down
-                log.warning("Overlay tick failed: %s", exc)
+                failures += 1
+                # A persistent compose failure must not flood the
+                # journal at 30 Hz; report it once, then every ~5 s.
+                if failures in (1, 150) or failures % 300 == 0:
+                    log.warning("Overlay tick failed (%d): %s", failures, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -712,7 +734,7 @@ class BreathRenderer(EffectRenderer):
         t0 = time.monotonic()
         while not self._stop.is_set():
             frame = self.frame_at(header, rgb, time.monotonic() - t0)
-            self.sender.send_rgb(frame)
+            self.sender.send_rendered(frame)
             time.sleep(RENDER_INTERVAL)
 
 
@@ -751,7 +773,7 @@ class RainbowRenderer(EffectRenderer):
         t0 = time.monotonic()
         while not self._stop.is_set():
             frame = self.frame_at(header, rgb, time.monotonic() - t0)
-            self.sender.send_rgb(frame)
+            self.sender.send_rendered(frame)
             time.sleep(RENDER_INTERVAL)
 
 
@@ -822,7 +844,7 @@ class PatrolRenderer(EffectRenderer):
         t0 = time.monotonic()
         while not self._stop.is_set():
             frame = self.frame_at(header, rgb, time.monotonic() - t0)
-            self.sender.send_rgb(frame)
+            self.sender.send_rendered(frame)
             time.sleep(RENDER_INTERVAL)
 
 
@@ -941,8 +963,7 @@ def _start_event_sources(overlays, event_config, wled_host):
     if overlays.config.temp_enabled:
         sources.append(TemperatureMonitor(overlays).start())
     if overlays.config.audio_enabled:
-        sources.append(AudioMonitor(
-            overlays, user=event_config.get("audio_user", "").strip()).start())
+        sources.append(AudioMonitor(overlays).start())
 
     if _config_bool(event_config.get("event_socket_enabled"), True):
         path = event_config.get("event_socket") or DEFAULT_SOCKET

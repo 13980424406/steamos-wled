@@ -142,6 +142,27 @@ class ValidateSettingsTests(unittest.TestCase):
         self.assertEqual(result["audio_mode"], "pulse")
         self.assertEqual(result["audio_direction"], "center")
 
+    def test_audio_user_is_not_a_setting_any_more(self):
+        result = admin_helper.validate_settings(
+            dict(self.settings, audio_user="deck"))
+        self.assertNotIn("audio_user", result)
+
+
+class TestManagerSettingsSurface(unittest.TestCase):
+    def test_settings_have_no_audio_user_field(self):
+        self.assertNotIn("audio_user", steamos_wled_manager.DEFAULTS)
+        self.assertNotIn("audio_user", steamos_wled_manager.EXTRA_SETTINGS)
+
+    def test_missing_audio_user_is_absent_from_loaded_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "steamos-wled.conf"
+            path.write_text("[steamos-wled]\nwled_host = 10.0.0.9\n",
+                            encoding="utf-8")
+            loaded = steamos_wled_manager.load_settings(
+                str(path), language="en")
+        self.assertNotIn("audio_user", loaded)
+        self.assertEqual(loaded["wled_host"], "10.0.0.9")
+
 
 class HelperLocalizationImportTests(unittest.TestCase):
     def test_installed_helper_can_import_its_localization_module(self):
@@ -340,6 +361,25 @@ class ApplySettingsTests(unittest.TestCase):
         parser.read(self.config_path)
         self.assertEqual(
             parser.get("steamos-wled", "overlay_enabled"), "false")
+
+    def test_legacy_audio_user_key_is_preserved_but_ignored(self):
+        original = b"[steamos-wled]\naudio_user = oldaccount\n"
+        settings = admin_helper.validate_settings({
+            "output_mode": "wled",
+            "wled_host": "192.168.1.50",
+            "wled_port": "21324",
+            "num_leds": "17",
+            "usb_device": "/dev/ttyACM0",
+            "usb_baud": "115200",
+            "usb_protocol": "adalight",
+        })
+        data = admin_helper._config_bytes(settings, original)
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(data.decode("utf-8"))
+        # Left in place so a manual downgrade still works, but the bridge
+        # no longer reads it.
+        self.assertEqual(
+            parser.get("steamos-wled", "audio_user"), "oldaccount")
 
     def test_restart_failure_restores_previous_configuration(self):
         original = b"[steamos-wled]\nwled_host = old-host\n"

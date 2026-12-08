@@ -14,10 +14,10 @@ reach only disables that one layer.
 import glob
 import logging
 import os
+import re
 import select
 import subprocess
 import threading
-import time
 
 log = logging.getLogger("steamos_wled_state")
 
@@ -119,16 +119,39 @@ class TemperatureMonitor(object):
                 return
 
 
-def _audio_command():
+SINK_ALIAS = "@DEFAULT_AUDIO_SINK@"
+
+
+def _audio_command(target=None):
     return [
         "pw-record",
-        "--target", "@DEFAULT_AUDIO_SINK@",
+        "--target", target or SINK_ALIAS,
         "-P", "{ stream.capture.sink = true }",
         "--rate", str(AUDIO_SAMPLE_RATE),
         "--channels", "1",
         "--format", "s16",
         "-",
     ]
+
+
+def resolve_default_sink(prefix=(), runner=None, timeout=2.0):
+    """Resolve ``@DEFAULT_AUDIO_SINK@`` to a node id via ``wpctl``.
+
+    ``pw-record --target`` accepts a numeric node id on every PipeWire
+    version, while the ``@DEFAULT_AUDIO_SINK@`` alias is only understood
+    by some of them. Returns None when wpctl is missing or prints
+    something unexpected, in which case the caller keeps the alias.
+    """
+    runner = runner or subprocess.run
+    try:
+        result = runner(
+            list(prefix) + ["wpctl", "inspect", SINK_ALIAS],
+            check=False, capture_output=True, text=True, timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"^\s*id\s+(\d+)", result.stdout or "", re.MULTILINE)
+    return match.group(1) if match else None
 
 
 def _run_as(user):
@@ -142,9 +165,9 @@ def _run_as(user):
     try:
         entry = pwd.getpwnam(user)
     except KeyError:
-        log.warning("Audio capture user '%s' does not exist", user)
+        log.debug("Audio capture user '%s' does not exist", user)
         return None
-    if os.geteuid() != 0:
+    if not _is_root():
         return []
     runtime = "/run/user/%d" % entry.pw_uid
     return [
@@ -154,26 +177,126 @@ def _run_as(user):
     ]
 
 
+def _is_root():
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid is not None and geteuid() == 0
+
+
+def _username_for_uid(uid):
+    try:
+        import pwd
+    except ImportError:
+        return None
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return None
+
+
+def _logind_graphical_user(runner=None):
+    """User owning an active graphical session, according to logind."""
+    runner = runner or subprocess.run
+    try:
+        listing = runner(
+            ["loginctl", "list-sessions", "--no-legend"],
+            check=False, capture_output=True, text=True, timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in (listing.stdout or "").splitlines():
+        fields = line.split()
+        if len(fields) < 3 or not fields[1].isdigit():
+            continue
+        session, uid = fields[0], int(fields[1])
+        try:
+            details = runner(
+                ["loginctl", "show-session", session,
+                 "-p", "Type", "-p", "Active", "-p", "Class"],
+                check=False, capture_output=True, text=True, timeout=2.0,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        properties = {}
+        for detail in (details.stdout or "").splitlines():
+            key, _, value = detail.partition("=")
+            properties[key.strip()] = value.strip()
+        if properties.get("Active") != "yes":
+            continue
+        if properties.get("Class") not in (None, "", "user"):
+            continue
+        if properties.get("Type") in ("wayland", "x11", "mir", "tty"):
+            name = _username_for_uid(uid)
+            if name:
+                return name
+    return None
+
+
+def detect_session_user(run_root="/run/user", runner=None):
+    """Best guess at the desktop user that owns the audio session.
+
+    A live PipeWire/PulseAudio socket in ``/run/user/<uid>`` is the
+    strongest signal, since that is exactly what capture needs. Several
+    candidates are disambiguated with logind's active graphical session;
+    failing that the lowest uid wins, which is the account created at
+    install time on a single-user machine.
+    """
+    candidates = []
+    try:
+        entries = os.listdir(run_root)
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        base = os.path.join(run_root, entry)
+        if os.path.exists(os.path.join(base, "pipewire-0")) or \
+                os.path.exists(os.path.join(base, "pulse", "native")):
+            candidates.append(int(entry))
+
+    if not candidates:
+        # No audio socket visible (not running as root?): logind can
+        # still name the graphical session owner.
+        return _logind_graphical_user(runner)
+
+    names = [name for name in
+             (_username_for_uid(uid) for uid in sorted(candidates)) if name]
+    if not names:
+        return _logind_graphical_user(runner)
+    if len(names) == 1:
+        return names[0]
+
+    graphical = _logind_graphical_user(runner)
+    return graphical if graphical in names else names[0]
+
+
 class AudioMonitor(object):
     """Captures the default sink and feeds the audio VU overlay.
 
     The capture command runs as the configured desktop user when the
     bridge is a root service, because ``pw-record`` needs that user's
     PipeWire session. Failures are retried, never fatal.
+
+    ``user`` is never configured: the desktop session owner is detected
+    automatically, and detection runs again on every retry so a late
+    login or a user switch is picked up without a service restart.
     """
 
-    def __init__(self, overlays, user="", retry_interval=AUDIO_RETRY_INTERVAL,
-                 command=None, popen=None):
+    def __init__(self, overlays, retry_interval=AUDIO_RETRY_INTERVAL,
+                 command=None, popen=None, runner=None, detect=None):
         self.overlays = overlays
-        self.user = user
         self.retry_interval = retry_interval
         self.command = command or _audio_command()
         self._popen = popen or subprocess.Popen
+        self._runner = runner
+        self._detect = detect or detect_session_user
         self._stop = threading.Event()
         self._thread = None
         self.level = 0.0
         self.peak = 0.0
         self._reported_missing = False
+        self._announced_user = None
+        self.effective_user = None
+        self.resolved_target = None
 
     def start(self):
         self._stop.clear()
@@ -190,17 +313,54 @@ class AudioMonitor(object):
     def thread_alive(self):
         return self._thread is not None and self._thread.is_alive()
 
+    def _effective_user(self):
+        """The desktop session owner, re-detected on every attempt.
+
+        There is no configuration knob for this on purpose: the account
+        that owns the audio session is a property of the running system,
+        not of the installation, and it changes when someone else logs
+        in.
+        """
+        detected = self._detect()
+        if detected and detected != self._announced_user:
+            log.info("Audio overlay: using the desktop session of '%s'",
+                     detected)
+            self._announced_user = detected
+        self.effective_user = detected
+        return detected
+
     def _build_command(self):
-        prefix = _run_as(self.user)
+        user = self._effective_user()
+        if user is None and _is_root():
+            # Root with no detectible session: capture would run as root
+            # and fail, so wait instead of spamming retries.
+            return None
+        prefix = _run_as(user)
         if prefix is None:
             return None
+        # Resolve the default sink to a node id when possible; the
+        # alias only works on newer PipeWire builds.
+        sink = resolve_default_sink(prefix, self._runner)
+        self.resolved_target = sink
+        if sink:
+            return [sink if part == SINK_ALIAS else part
+                    for part in prefix + list(self.command)]
         return prefix + list(self.command)
 
     def _run(self):
         while not self._stop.is_set():
             command = self._build_command()
             if command is None:
-                return
+                # No usable account yet (misspelled name, nobody logged
+                # in). Keep retrying: fixing the config or logging in
+                # recovers without a service restart.
+                if not self._reported_missing:
+                    log.info("Audio overlay: no desktop session user yet; "
+                             "retrying every %gs", self.retry_interval)
+                    self._reported_missing = True
+                if self._stop.wait(self.retry_interval):
+                    return
+                continue
             try:
                 process = self._popen(
                     command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -214,7 +374,10 @@ class AudioMonitor(object):
                 continue
 
             self._reported_missing = False
-            log.info("Audio overlay: capturing the default sink")
+            log.info("Audio overlay: capturing the default sink%s as %s",
+                     "" if self.resolved_target is None
+                     else " (node %s)" % self.resolved_target,
+                     self.effective_user or "the current user")
             try:
                 self._pump(process)
             finally:
