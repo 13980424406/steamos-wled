@@ -94,44 +94,6 @@ module_is_loaded() {
 		/proc/modules
 }
 
-# Ask the user for a WLED address, offering validated discoveries first.
-prompt_wled_host() {
-	local config_path="$1" default_host answer index
-	local -a found=()
-	default_host="$(config_wled_host "$config_path")"
-	[[ -n "$default_host" ]] || default_host="$WLED_HOST"
-
-	echo "Searching for a WLED device on the network..."
-	while IFS= read -r answer; do
-		[[ -n "$answer" ]] && found+=("$answer")
-	done < <(discover_wled_hosts "$config_path" --subnet)
-
-	if ((${#found[@]} == 1)); then
-		echo "Found WLED device: ${found[0]}"
-		read -rp "Use it? [Y/n]: " answer
-		if [[ ! "${answer,,}" =~ ^(n|no)$ ]]; then
-			printf '%s\n' "${found[0]}"
-			return 0
-		fi
-	elif ((${#found[@]} > 1)); then
-		echo "Found WLED devices:"
-		for index in "${!found[@]}"; do
-			printf '  %d) %s\n' "$((index + 1))" "${found[index]}"
-		done
-		read -rp "Select one (1-${#found[@]}), or press Enter for manual entry: " answer
-		if [[ "$answer" =~ ^[0-9]+$ ]] &&
-			((10#$answer >= 1 && 10#$answer <= ${#found[@]})); then
-			printf '%s\n' "${found[$((10#$answer - 1))]}"
-			return 0
-		fi
-	else
-		echo "No WLED device answered; enter its address manually."
-	fi
-
-	read -rp "WLED IP address [$default_host]: " answer
-	printf '%s\n' "${answer:-$default_host}"
-}
-
 usage() {
 	cat <<'EOF'
 Usage: sudo ./install.sh [options]
@@ -453,7 +415,10 @@ if [[ "$NO_PROMPT" == "0" && -t 0 ]]; then
 
 	if [[ "$OUTPUT_MODE" == "wled" || "$OUTPUT_MODE" == "both" ]]; then
 		if [[ "$WLED_HOST_SET" == "0" ]]; then
-			WLED_HOST="$(prompt_wled_host /etc/steamos-wled.conf)"
+			# Keep only the last line: the prompt's only stdout is the
+			# address, but a future log line must not corrupt it.
+			WLED_HOST="$(prompt_wled_host /etc/steamos-wled.conf | tail -n 1)"
+			WLED_HOST="${WLED_HOST//$'\r'/}"
 		fi
 		if [[ "$WLED_PORT_SET" == "0" ]]; then
 			read -rp "WLED UDP port [$WLED_PORT]: " INPUT

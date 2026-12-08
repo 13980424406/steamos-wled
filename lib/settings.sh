@@ -207,6 +207,48 @@ for host, found in zip(hosts, results):
 PY
 }
 
+# Ask the user for a WLED address, offering validated discoveries first.
+#
+# Only the chosen address may go to stdout: the installer captures this
+# with $(...), so any progress line printed to stdout would end up inside
+# the host value and be rejected by the whitespace validation.
+prompt_wled_host() {
+	local config_path="${1:-}" default_host answer index
+	local -a found=()
+	default_host="$(config_wled_host "$config_path" 2>/dev/null || true)"
+	[[ -n "$default_host" ]] || default_host="${WLED_HOST:-}"
+
+	echo "Searching for a WLED device on the network..." >&2
+	while IFS= read -r answer; do
+		[[ -n "$answer" ]] && found+=("$answer")
+	done < <(discover_wled_hosts "$config_path" --subnet)
+
+	if ((${#found[@]} == 1)); then
+		echo "Found WLED device: ${found[0]}" >&2
+		read -rp "Use it? [Y/n]: " answer
+		if [[ ! "${answer,,}" =~ ^(n|no)$ ]]; then
+			printf '%s\n' "${found[0]}"
+			return 0
+		fi
+	elif ((${#found[@]} > 1)); then
+		echo "Found WLED devices:" >&2
+		for index in "${!found[@]}"; do
+			printf '  %d) %s\n' "$((index + 1))" "${found[index]}" >&2
+		done
+		read -rp "Select one (1-${#found[@]}), or press Enter for manual entry: " answer
+		if [[ "$answer" =~ ^[0-9]+$ ]] &&
+			((10#$answer >= 1 && 10#$answer <= ${#found[@]})); then
+			printf '%s\n' "${found[$((10#$answer - 1))]}"
+			return 0
+		fi
+	else
+		echo "No WLED device answered; enter its address manually." >&2
+	fi
+
+	read -rp "WLED IP address [$default_host]: " answer
+	printf '%s\n' "${answer:-$default_host}"
+}
+
 # Print validated WLED hosts, best candidate first.
 #   discover_wled_hosts <existing-config-path> [--subnet]
 discover_wled_hosts() {

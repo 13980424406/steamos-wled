@@ -134,4 +134,32 @@ fi
 [[ -z "$(WLED_LOCAL_ADDRESS=not-an-ip wled_subnet_candidates)" ]] ||
 	fail "wled_subnet_candidates accepted a non-address"
 
+# --- Interactive prompt contract -----------------------------------------
+# The installer captures prompt_wled_host with $(...). Only the address
+# may reach stdout; a progress line would be folded into the value and
+# rejected as "Invalid --wled host: whitespace ...".
+prompt_config="$TEST_ROOT/absent.conf"
+
+discover_wled_hosts() { printf '192.168.1.42\n'; }
+prompt_result="$(printf '\n' | prompt_wled_host "$prompt_config" 2>/dev/null)"
+[[ "$prompt_result" == "192.168.1.42" ]] ||
+	fail "prompt_wled_host polluted stdout: $(printf '%q' "$prompt_result")"
+[[ "$(printf '\n' | prompt_wled_host "$prompt_config" 2>/dev/null | wc -l)" == "1" ]] ||
+	fail "prompt_wled_host wrote more than one stdout line"
+validate_installer_settings wled "$prompt_result" 21324 17 \
+	/dev/ttyACM0 115200 adalight ||
+	fail "captured prompt value failed host validation"
+
+discover_wled_hosts() { return 0; }
+[[ "$(printf '10.0.0.7\n' | prompt_wled_host "$prompt_config" 2>/dev/null)" == "10.0.0.7" ]] ||
+	fail "prompt_wled_host manual entry failed"
+
+discover_wled_hosts() { printf '10.0.0.1\n10.0.0.2\n'; }
+[[ "$(printf '2\n' | prompt_wled_host "$prompt_config" 2>/dev/null)" == "10.0.0.2" ]] ||
+	fail "prompt_wled_host selection failed"
+
+discover_wled_hosts() { printf '10.0.0.9\n'; }
+[[ "$(printf 'n\n10.0.0.8\n' | prompt_wled_host "$prompt_config" 2>/dev/null)" == "10.0.0.8" ]] ||
+	fail "prompt_wled_host rejection path failed"
+
 echo "Installer settings tests passed."
