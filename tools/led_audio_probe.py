@@ -216,6 +216,59 @@ def header(config, demo):
     return "\n".join(lines)
 
 
+class Summary(object):
+    """Running statistics, so two tracks can be compared as numbers.
+
+    Eyeballing a scrolling table cannot tell "this song is quieter" from
+    "my capture is wrong"; a summary line can.
+    """
+
+    def __init__(self, bands=system_state.SPECTRUM_BANDS):
+        self.frames = 0
+        self.level_sum = 0.0
+        self.level_min = 1.0
+        self.level_max = 0.0
+        self.band_sum = [0.0] * bands
+        self.beats = 0
+        self.bass_max = 0.0
+        self.bass_sum = 0.0
+
+    def add(self, monitor):
+        self.frames += 1
+        self.level_sum += monitor.level
+        self.level_min = min(self.level_min, monitor.level)
+        self.level_max = max(self.level_max, monitor.level)
+        bands = monitor.analyser.raw if monitor.analyser else None
+        if bands:
+            for index, value in enumerate(bands[:len(self.band_sum)]):
+                self.band_sum[index] += value
+        if monitor.last_beat > 0:
+            self.beats += 1
+        self.bass_sum += monitor.bass
+        self.bass_max = max(self.bass_max, monitor.bass)
+
+    def report(self):
+        if not self.frames:
+            return "no audio received"
+        seconds = self.frames * system_state.AUDIO_CHUNK_SECONDS
+        bands = [value / self.frames for value in self.band_sum]
+        loud = sum(1 for value in bands if value > 0.5)
+        active = [value for value in bands if value > 0.05]
+        parts = [
+            "audio %.1f s" % seconds,
+            "level mean %.2f (%.2f-%.2f)" % (
+                self.level_sum / self.frames, self.level_min, self.level_max),
+            "bands mean %.2f, %d/%d above half" % (
+                sum(bands) / len(bands), loud, len(bands)),
+            "loud bands spread %s" % ("flat" if len(active) > 10 else
+                                      "peaky" if active else "silent"),
+            "beats %.1f/s" % (self.beats / seconds if seconds else 0.0),
+            "bass gate mean %.2f max %.2f" % (
+                self.bass_sum / self.frames, self.bass_max),
+        ]
+        return " | ".join(parts)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Show the audio levels the LED overlay would render",
@@ -259,12 +312,14 @@ def main(argv=None):
 
     print(header(config, args.demo))
     chunks = demo_chunks() if args.demo else live_chunks()
+    summary = Summary()
     try:
         for index, samples in enumerate(chunks):
             if args.frames and index >= args.frames:
                 break
             tempo[0] = index * system_state.AUDIO_CHUNK_SECONDS
             monitor._process(samples)
+            summary.add(monitor)
             print("%6.2fs %s" % (index * system_state.AUDIO_CHUNK_SECONDS,
                                  describe(monitor, config, args.leds)))
     except KeyboardInterrupt:
@@ -273,6 +328,8 @@ def main(argv=None):
         print("audio capture unavailable (%s); try --demo" % exc,
               file=sys.stderr)
         return 1
+    print("")
+    print("summary: " + summary.report())
     return 0
 
 

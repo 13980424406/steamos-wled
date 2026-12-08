@@ -94,5 +94,41 @@ class DemoStreamTests(unittest.TestCase):
         self.assertIn("window", text)
 
 
+class SummaryTests(unittest.TestCase):
+    def test_reports_level_bands_and_bass(self):
+        config = probe.OverlayConfig()
+        monitor = probe.build_monitor(config, clock=lambda: 0.0)
+        summary = probe.Summary()
+        for index in range(50):
+            monitor._process(probe.demo_chunk(index * probe.CHUNK_SAMPLES))
+            summary.add(monitor)
+        text = summary.report()
+        self.assertIn("audio 1.0 s", text)
+        self.assertIn("level mean", text)
+        self.assertIn("bands mean", text)
+        self.assertIn("bass gate", text)
+
+    def test_quiet_and_loud_tracks_report_differently(self):
+        config = probe.OverlayConfig()
+
+        def measure(scale):
+            monitor = probe.build_monitor(config, clock=lambda: 0.0)
+            summary = probe.Summary()
+            for index in range(50):
+                chunk = [int(sample * scale) for sample in
+                         probe.demo_chunk(index * probe.CHUNK_SAMPLES)]
+                monitor._process(chunk)
+                summary.add(monitor)
+            return summary
+
+        loud = measure(1.0)
+        quiet = measure(0.05)
+        self.assertGreater(loud.level_sum, quiet.level_sum)
+        self.assertGreater(loud.bass_max, quiet.bass_max)
+
+    def test_empty_summary_is_explicit(self):
+        self.assertEqual(probe.Summary().report(), "no audio received")
+
+
 if __name__ == "__main__":
     unittest.main()
