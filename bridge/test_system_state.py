@@ -125,14 +125,17 @@ class FakeOverlays(object):
         self.temperatures = []
         self.audio = []
         self.beats = []
+        self.bass = []
         self.config = overlays.OverlayConfig()
 
     def update_temperature(self, celsius, now=None):
         self.temperatures.append(celsius)
 
-    def update_audio(self, level, peak=0.0, now=None, spectrum=None, beat=0.0):
+    def update_audio(self, level, peak=0.0, now=None, spectrum=None,
+                     beat=0.0, bass=None):
         self.audio.append((level, peak, spectrum))
         self.beats.append(beat)
+        self.bass.append(bass)
 
 
 class TestMonitors(unittest.TestCase):
@@ -363,6 +366,30 @@ class TestSpectrumAnalyser(unittest.TestCase):
         analyser.reset()
         self.assertEqual(analyser.update([0] * 960), [0.0] * 16)
 
+    def test_runtime_settings_reach_the_analyser(self):
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None)
+        monitor.update_settings(agc="vivid", attack=0.9, release=0.4,
+                                beat_sensitivity=9.0, beat_flash=False,
+                                floor_db=-30.0, ceiling_db=-6.0)
+        self.assertEqual(monitor.analyser.agc, "vivid")
+        self.assertAlmostEqual(monitor.analyser.attack, 0.9)
+        self.assertAlmostEqual(monitor.analyser.release, 0.4)
+        self.assertAlmostEqual(monitor.beat_sensitivity, 3.0)  # clamped
+        self.assertFalse(monitor.beat_flash)
+        self.assertAlmostEqual(monitor.floor_db, -30.0)
+
+    def test_spectrum_can_be_switched_on_and_off(self):
+        monitor = AudioMonitor(FakeOverlays(), spectrum=False,
+                               detect=lambda: None)
+        self.assertIsNone(monitor.analyser)
+        monitor.update_settings(spectrum=True)
+        self.assertIsNotNone(monitor.analyser)
+        monitor.update_settings(spectrum=False)
+        self.assertIsNone(monitor.analyser)
+        monitor._process(self.tone())
+        self.assertIsNone(monitor.overlays.audio[-1][2])
+
     def test_unknown_agc_name_falls_back_to_off(self):
         analyser = system_state.SpectrumAnalyser(agc="turbo")
         self.assertEqual(analyser.agc, "off")
@@ -418,6 +445,65 @@ class TestBeatDetection(unittest.TestCase):
         clock[0] = 1.0
         monitor._process(self.loud())
         self.assertEqual(monitor.overlays.beats[-1], 0.0)
+
+    def bass(self, amplitude, frequency=55.0):
+        import math
+        return [int(amplitude * math.sin(
+            2 * math.pi * frequency * index / self.RATE))
+            for index in range(960)]
+
+    def test_bass_gate_is_dark_in_silence(self):
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None)
+        for _ in range(25):
+            monitor._process(self.quiet())
+        self.assertEqual(monitor.bass, 0.0)
+        self.assertEqual(monitor.overlays.bass[-1], 0.0)
+
+    def test_bass_gate_lights_up_on_a_loud_low_end(self):
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None)
+        for _ in range(3):
+            monitor._process(self.bass(28000))
+        self.assertGreater(monitor.bass, 0.8)
+
+    def test_high_frequency_does_not_light_the_bass_gate(self):
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None)
+        for _ in range(5):
+            monitor._process(self.bass(28000, frequency=4000.0))
+        self.assertLess(monitor.bass, 0.2)
+
+    def test_sustained_bass_fades_out_instead_of_staying_lit(self):
+        """The whole point of the adaptive floor: no endless full brightness."""
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None, bass_adapt=2.0)
+        for _ in range(5):
+            monitor._process(self.bass(28000))
+        bright = monitor.bass
+        # Five "seconds" of the same note, at 20 ms per chunk.
+        for _ in range(250):
+            monitor._process(self.bass(28000))
+        self.assertGreater(bright, 0.8)
+        self.assertLess(monitor.bass, 0.2)
+
+    def test_bass_gate_returns_after_the_drone_stops(self):
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None, bass_adapt=2.0)
+        for _ in range(250):
+            monitor._process(self.bass(28000))
+        self.assertLess(monitor.bass, 0.3)
+        for _ in range(50):        # a short silent gap, then the next hit
+            monitor._process(self.quiet())
+        monitor._process(self.bass(28000))
+        self.assertGreater(monitor.bass, 0.6)
+
+    def test_adapt_zero_keeps_an_absolute_gate(self):
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None, bass_adapt=0.0)
+        for _ in range(250):
+            monitor._process(self.bass(28000))
+        self.assertGreater(monitor.bass, 0.8)
 
     def kick_track(self, start):
         """One kick per 0.5 s over a sustained bassline."""
@@ -572,6 +658,66 @@ class TestBeatDetection(unittest.TestCase):
         plain = AudioMonitor(FakeOverlays(), spectrum=False, detect=lambda: None)
         plain._process(self.tone(440))
         self.assertIsNone(plain.overlays.audio[-1][2])
+
+
+class TestPcmBuffering(unittest.TestCase):
+    """pw-record hands over whatever the pipe holds, not neat 20 ms chunks.
+
+    Feeding fragments straight into the analysis made the level dip on
+    every short read and made the spectrum window jump, which is what a
+    "stuttering" strip looked like.
+    """
+
+    RATE = 48000
+
+    def raw(self, chunks=1):
+        import math
+        import struct
+        samples = []
+        for index in range(960 * chunks):
+            samples.append(int(8000 * math.sin(
+                2 * math.pi * 220 * index / self.RATE)))
+        return struct.pack("<%dh" % len(samples), *samples)
+
+    def monitor(self):
+        return AudioMonitor(FakeOverlays(), detect=lambda: None)
+
+    def test_fragments_are_joined_into_whole_chunks(self):
+        monitor = self.monitor()
+        raw = self.raw(3) + b"\x00" * 100
+        processed = 0
+        for start in range(0, len(raw), 1000):
+            processed += monitor.feed(raw[start:start + 1000])
+        self.assertEqual(processed, 3)
+        self.assertEqual(len(monitor.overlays.audio), 3)
+
+    def test_a_partial_chunk_is_never_analysed(self):
+        monitor = self.monitor()
+        raw = self.raw(1)
+        self.assertEqual(monitor.feed(raw[:100]), 0)
+        self.assertEqual(monitor.overlays.audio, [])
+        self.assertEqual(monitor.feed(raw[100:]), 1)
+        self.assertEqual(len(monitor.overlays.audio), 1)
+
+    def test_level_does_not_depend_on_the_write_size(self):
+        def run(block):
+            monitor = self.monitor()
+            raw = self.raw(5)
+            for start in range(0, len(raw), block):
+                monitor.feed(raw[start:start + block])
+            return [round(level, 4) for level, _, _ in monitor.overlays.audio]
+
+        reference = run(1920)
+        self.assertEqual(len(reference), 5)
+        self.assertEqual(run(4096), reference)
+        self.assertEqual(run(1000), reference)
+
+    def test_stale_backlog_is_dropped_instead_of_replayed(self):
+        monitor = self.monitor()
+        monitor.max_backlog_chunks = 2
+        processed = monitor.feed(self.raw(10))
+        self.assertLessEqual(processed, 2)
+        self.assertGreaterEqual(processed, 1)
 
 
 class TestManagerThreadSafety(unittest.TestCase):

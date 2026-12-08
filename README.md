@@ -402,6 +402,18 @@ shows one of four meters (`audio_mode`):
 | `solid` | One color, filled length follows the level |
 | `pulse` | One color, the whole bar breathes with the level |
 | `spectrum` | 16 log-spaced frequency bands laid across the strip, colored by pitch |
+| `bass` | Subwoofer look: the whole strip slams on with the low end and goes black between hits |
+
+`bass` watches only the first three bands (≈40–90 Hz) and turns the strip
+into a single light: loud bass is full brightness, quiet bass is black.
+Its threshold is **adaptive** — it follows a slow envelope of the bass, so
+a drone or a bass-heavy chorus cannot leave the strip fully lit: the
+envelope climbs one full-scale unit every `audio_bass_adapt` seconds
+(default 6) and the strip fades to black in that time, then slams back on
+at the next hit. `audio_bass_threshold` (default 0.35) is how far above
+that floor the bass must go for full brightness, and `audio_bass_release`
+(default 0.25 s) is the fade-out after each hit. Set `audio_bass_adapt =
+0` to disable the tracking if you really want absolute brightness.
 
 It is completely independent of Steam: anything that reaches the default
 output — music, a browser, a video player, Steam's own UI sounds — drives
@@ -428,6 +440,12 @@ reactive usermod exposes:
 | `audio_level_floor`, `audio_level_ceiling` | dBFS window of the VU meter (defaults −46…−6) |
 
 `beat_flash` applies to every audio mode, not just `spectrum`.
+
+The analysis runs on exact 20 ms chunks whatever block size PipeWire
+delivers, and while an audio layer owns the strip the overlay is
+recomposed at 50 Hz (the analysis rate) instead of the usual 30 Hz — a
+30 Hz refresh on 50 Hz data is what makes bars look like they are
+stepping.
 
 ### Making it feel rhythmic
 
@@ -462,6 +480,9 @@ settings are wrong for the music. Three things matter:
    | Flash misses the kick | lower `beat_sensitivity` (1.2), keep `beat_flash = true` |
    | Flash on every hi-hat | raise `beat_sensitivity` (1.6–2.0) |
    | Bottom LEDs never move | raise `spectrum_gain` (1.2–1.5) |
+   | Bass mode holds too long | lower `audio_bass_adapt` (3–4 s) |
+   | Bass mode glow too long | lower `audio_bass_release` (0.1–0.15 s) |
+   | Bass mode not sensitive enough | lower `audio_bass_threshold` (0.2–0.25) |
 
    Beats are detected on the *first three bands* (≈40–90 Hz) and on the
    *rise* of their energy, not on the absolute level: a kick that lands on
@@ -614,8 +635,25 @@ manager has three tabs:
   boot/shutdown/suspend/resume animations, plus buttons that preview a
   notification or an achievement on the strip.
 - **Temperature / Audio** — the two level layers, their thresholds, the
-  temperature indicator width, VU mode/direction, and the hold time
-  after silence.
+  temperature indicator width, VU mode/direction, the hold time after
+  silence, spectrum palette/auto gain/rise/fall, and beat detection.
+
+Audio controls apply to the running service **as soon as they change**,
+without saving: the manager debounces edits for 250 ms and sends a
+`config …` line over the bridge's event socket, so a palette or beat
+sensitivity can be auditioned against live music. Nothing is written to
+`/etc/steamos-wled.conf` until **Save and Apply**, and if the service is
+not running the tab says so instead of silently doing nothing. The same
+path is available from a terminal:
+
+```sh
+python3 tools/led_event.py config audio_mode=spectrum beat_sensitivity=1.6
+python3 tools/led_event.py config audio_palette=hue spectrum_agc=vivid
+```
+
+Only audio keys are accepted at runtime, each one is validated (an
+invalid value keeps the previous setting), and the change lives in memory
+only.
 
 **Save and Apply** validates the settings, writes
 `/etc/steamos-wled.conf`, and restarts the bridge service; the window

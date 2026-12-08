@@ -37,6 +37,7 @@ from overlays import (
     blend_frames,
     parse_color,
     apply_beat,
+    render_bass,
     render_spectrum,
     render_temperature,
     render_vu,
@@ -525,6 +526,29 @@ class TestSpectrumRendering(unittest.TestCase):
     def test_palette_choice_falls_back_to_spectrum(self):
         config = OverlayConfig.from_mapping({"audio_palette": "sideways"})
         self.assertEqual(config.audio_palette, "spectrum")
+
+    def test_bass_mode_lights_every_led_or_none(self):
+        config = OverlayConfig()
+        self.assertEqual(render_bass(4, config, 0.0), [(0, 0, 0)] * 4)
+        self.assertEqual(len(set(render_bass(4, config, 1.0))), 1)
+        self.assertEqual(render_bass(4, config, 1.0)[0],
+                         config.audio_solid_color)
+        half = render_bass(4, config, 0.5)[0]
+        self.assertLess(max(half), max(config.audio_solid_color))
+        self.assertGreater(max(half), 0)
+
+    def test_bass_mode_uses_the_gate_not_the_vu_level(self):
+        config = OverlayConfig()
+        config.audio_enabled = True
+        config.audio_mode = "bass"
+        manager = OverlayManager(4, config, clock=lambda: 0.0)
+        manager.update_audio(0.9, 0.9, now=0.0, bass=0.0)
+        dark = manager.compose(now=0.0)
+        self.assertEqual(dark, [(0, 0, 0)] * 4)
+
+        manager.update_audio(0.9, 0.9, now=0.0, bass=1.0)
+        lit = manager.compose(now=0.0)
+        self.assertEqual(lit, [config.audio_solid_color] * 4)
 
     def test_spectrum_settings_are_read_from_the_config(self):
         config = OverlayConfig.from_mapping({

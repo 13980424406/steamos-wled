@@ -45,6 +45,7 @@ from steamos_wled_bridge import (
     GAMMA,
     HDR_FMT,
     FrameStats,
+    AudioRuntime,
     apply_gamma,
     build_outputs,
     dial_response,
@@ -53,10 +54,12 @@ from steamos_wled_bridge import (
     read_frame,
     remap_rgb,
     load_config,
+    OverlayTicker,
     BreathRenderer,
     PatrolRenderer,
     RainbowRenderer,
 )
+from overlays import OverlayConfig, OverlayManager
 
 
 class TestReadCoalescedFrames(unittest.TestCase):
@@ -451,6 +454,122 @@ class TestLoadConfigEncoding(unittest.TestCase):
         settings = load_config(path)
         self.assertEqual(settings["wled_host"], "10.0.0.7")
         self.assertEqual(settings["num_leds"], 8)
+
+
+class FakeAudioMonitor(object):
+    """Stands in for the capture thread; records how it was configured."""
+
+    instances = []
+
+    def __init__(self, overlays, **options):
+        self.overlays = overlays
+        self.options = options
+        self.started = False
+        self.stopped = False
+        self.updates = []
+        FakeAudioMonitor.instances.append(self)
+
+    def start(self):
+        self.started = True
+        return self
+
+    def stop(self, timeout=1.0):
+        self.stopped = True
+
+    def update_settings(self, **options):
+        self.updates.append(options)
+
+
+class TestAudioRuntime(unittest.TestCase):
+    """The manager pushes settings; the monitor must follow without a restart."""
+
+    def setUp(self):
+        FakeAudioMonitor.instances = []
+        patcher = mock.patch("steamos_wled_bridge.AudioMonitor",
+                             FakeAudioMonitor)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.config = OverlayConfig()
+        self.config.audio_enabled = True
+        self.manager = OverlayManager(8, self.config)
+        self.runtime = AudioRuntime(self.manager)
+        self.addCleanup(self.runtime.stop)
+
+    def test_enabled_audio_starts_a_monitor(self):
+        monitor = FakeAudioMonitor.instances[0]
+        self.assertTrue(monitor.started)
+        self.assertEqual(monitor.options["floor_db"],
+                         self.config.audio_level_floor)
+
+    def test_changes_are_forwarded_to_the_running_monitor(self):
+        monitor = FakeAudioMonitor.instances[0]
+        applied = self.runtime.apply({"audio_mode": "spectrum",
+                                      "spectrum_agc": "vivid",
+                                      "beat_sensitivity": "1.8"})
+        self.assertEqual(applied["audio_mode"], "spectrum")
+        self.assertEqual(monitor.updates[-1]["agc"], "vivid")
+        self.assertAlmostEqual(monitor.updates[-1]["beat_sensitivity"], 1.8)
+        self.assertTrue(monitor.updates[-1]["spectrum"])
+        self.assertFalse(monitor.stopped)
+
+    def test_disabling_audio_stops_the_capture(self):
+        monitor = FakeAudioMonitor.instances[0]
+        self.runtime.apply({"audio_overlay": "false"})
+        self.assertTrue(monitor.stopped)
+        self.assertIsNone(self.runtime.monitor)
+
+    def test_unknown_settings_are_ignored(self):
+        monitor = FakeAudioMonitor.instances[0]
+        self.assertEqual(self.runtime.apply({"wled_host": "10.0.0.9"}), {})
+        self.assertEqual(monitor.updates, [])
+
+    def test_disabling_audio_releases_the_layer(self):
+        self.manager.update_audio(0.9, 0.9, now=0.0, spectrum=[0.5] * 16)
+        self.manager.compose(now=0.0)
+        self.runtime.apply({"audio_overlay": "false"})
+        self.assertFalse(self.manager.state_active("audio", now=0.1))
+        self.assertEqual(self.manager.governing(now=0.1), "steam")
+
+    def test_bass_mode_needs_the_filter_bank_even_without_beats(self):
+        self.config.audio_mode = "bass"
+        self.config.beat_flash = False
+        runtime = AudioRuntime(self.manager)
+        self.addCleanup(runtime.stop)
+        options = FakeAudioMonitor.instances[-1].options
+        self.assertTrue(options["spectrum"])
+        self.assertAlmostEqual(options["bass_threshold"],
+                               self.config.audio_bass_threshold)
+        self.assertAlmostEqual(options["bass_adapt"],
+                               self.config.audio_bass_adapt)
+
+    def test_bass_settings_can_be_changed_live(self):
+        monitor = FakeAudioMonitor.instances[0]
+        self.runtime.apply({"audio_bass_threshold": "0.2",
+                            "audio_bass_adapt": "3",
+                            "audio_bass_release": "0.5"})
+        update = monitor.updates[-1]
+        self.assertAlmostEqual(update["bass_threshold"], 0.2)
+        self.assertAlmostEqual(update["bass_adapt"], 3.0)
+        self.assertAlmostEqual(update["bass_release"], 0.5)
+
+
+class TestTickerInterval(unittest.TestCase):
+    def test_audio_layer_refreshes_at_the_audio_rate(self):
+        config = OverlayConfig()
+        config.audio_enabled = True
+        manager = OverlayManager(8, config, clock=lambda: 0.0)
+        ticker = OverlayTicker(mock.Mock(), manager)
+        self.assertAlmostEqual(ticker._current_interval(), 1.0 / 30.0)
+        manager.update_audio(0.5, 0.5, now=0.0, spectrum=[0.5] * 16)
+        self.assertAlmostEqual(ticker._current_interval(), 1.0 / 50.0)
+
+    def test_temperature_keeps_the_lazy_interval(self):
+        config = OverlayConfig()
+        config.temp_enabled = True
+        manager = OverlayManager(8, config)
+        manager.update_temperature(90.0)
+        ticker = OverlayTicker(mock.Mock(), manager)
+        self.assertAlmostEqual(ticker._current_interval(), 1.0 / 30.0)
 
 
 if __name__ == "__main__":

@@ -72,6 +72,15 @@ BEAT_FLOOR = 0.04
 BEAT_REFRACTORY = 0.18
 BEAT_DECAY = 0.90
 
+# The "bass" mode lights the whole strip on a loud low end. Its floor
+# follows a slow envelope of the bass so a sustained note cannot hold the
+# strip at full brightness: the envelope rises at one full-scale unit per
+# ``audio_bass_adapt`` seconds and falls BASS_BASELINE_FALL times faster.
+# BASS_SILENCE_FLOOR keeps hiss and rumble from lighting anything at all.
+BASS_MODE_BANDS = 3
+BASS_BASELINE_FALL = 0.25
+BASS_SILENCE_FLOOR = 0.25
+
 
 def _read_int(path):
     try:
@@ -571,6 +580,7 @@ class AudioMonitor(object):
                  spectrum=False, agc="normal", attack=0.7, release=0.25,
                  beat_flash=True, beat_sensitivity=1.35,
                  floor_db=AUDIO_FLOOR_DB, ceiling_db=AUDIO_CEILING_DB,
+                 bass_threshold=0.35, bass_adapt=6.0, bass_release=0.25,
                  clock=None):
         self.overlays = overlays
         self.retry_interval = retry_interval
@@ -587,6 +597,15 @@ class AudioMonitor(object):
         self.beat_sensitivity = _clamp(beat_sensitivity, 1.05, 3.0)
         self.floor_db = floor_db
         self.ceiling_db = ceiling_db
+        self.bass_threshold = _clamp(bass_threshold, 0.0, 0.9)
+        self.bass_adapt = max(bass_adapt, 0.0)
+        self.bass_release = max(bass_release, 0.02)
+        # Up to this many chunks of unprocessed audio are kept; anything
+        # older is dropped rather than replayed in a burst.
+        self.max_backlog_chunks = 5
+        self.bass = 0.0
+        self._bass_baseline = 0.0
+        self._buffer = bytearray()
         self._clock = clock or time.monotonic
         self._flux = 0.0
         self._previous = 0.0
@@ -690,11 +709,11 @@ class AudioMonitor(object):
                     pass
                 self.level = 0.0
                 self.peak = 0.0
+                self._buffer.clear()
             if not self._stop.is_set():
                 self._stop.wait(self.retry_interval)
 
     def _pump(self, process):
-        chunk_bytes = int(AUDIO_SAMPLE_RATE * AUDIO_CHUNK_SECONDS) * 2
         stream = process.stdout
         if stream is None:
             return
@@ -707,10 +726,48 @@ class AudioMonitor(object):
                 if process.poll() is not None:
                     return
                 continue
-            data = os.read(stream.fileno(), chunk_bytes)
+            try:
+                # Ask for several chunks at once: one syscall per 20 ms of
+                # audio burns CPU for nothing, and the extra data is what
+                # lets feed() keep whole chunks even when pw-record writes
+                # in its own block size.
+                data = os.read(stream.fileno(), self.chunk_bytes * 8)
+            except OSError:
+                return
             if not data:
                 return
-            self._process(_unpack_s16(data))
+            self.feed(data)
+
+    @property
+    def chunk_bytes(self):
+        return int(AUDIO_SAMPLE_RATE * AUDIO_CHUNK_SECONDS) * 2
+
+    def feed(self, data):
+        """Buffer raw PCM and analyse whole chunks only.
+
+        ``os.read`` returns whatever the pipe happens to hold, so one read
+        can carry half a chunk or three. Pushing those fragments straight
+        into the analysis made the level dip on every short read and made
+        the spectrum window jump, which is what "the lights stutter" looks
+        like. Only complete 20 ms chunks are analysed, and a backlog older
+        than a few chunks is dropped so the strip stays in sync with the
+        music instead of replaying stale audio in a burst.
+        """
+        self._buffer.extend(data)
+        chunk_bytes = self.chunk_bytes
+        backlog = chunk_bytes * self.max_backlog_chunks
+        if len(self._buffer) > backlog:
+            stale = len(self._buffer) - chunk_bytes
+            del self._buffer[:stale]
+            log.debug("Audio capture is behind: dropped %d ms of stale audio",
+                      int(stale * 500.0 / AUDIO_SAMPLE_RATE))
+        processed = 0
+        while len(self._buffer) >= chunk_bytes:
+            chunk = bytes(self._buffer[:chunk_bytes])
+            del self._buffer[:chunk_bytes]
+            self._process(_unpack_s16(chunk))
+            processed += 1
+        return processed
 
     def _process(self, samples):
         """Turn one chunk into level/peak (and bands) for the overlay."""
@@ -724,11 +781,94 @@ class AudioMonitor(object):
             self.peak = immediate
         else:
             self.peak = max(0.0, self.peak - LEVEL_PEAK_FALL)
-        bands = self.analyser.update(samples) if self.analyser else None
+        analyser = self.analyser
+        bands = analyser.update(samples) if analyser is not None else None
         beat = self._detect_beat(self.level, bands)
         self.last_beat = beat
+        self._bass_gate(bands)
         self.overlays.update_audio(self.level, self.peak, spectrum=bands,
-                                   beat=beat)
+                                   beat=beat, bass=self.bass)
+
+    def _bass_gate(self, bands):
+        """Whole-strip brightness for the ``bass`` mode.
+
+        Loud low end lights every LED, quiet low end blacks the strip out.
+        The floor follows a slow envelope of the bass, so a sustained note
+        cannot hold the strip at full brightness: the envelope climbs one
+        full-scale unit every ``bass_adapt`` seconds, which means a drone
+        fades the strip out completely in that time.
+        """
+        bass = self._bass(bands)
+        if bass is None:
+            return self.bass
+        interval = AUDIO_CHUNK_SECONDS
+        if self.bass_adapt > 0:
+            rise = interval / self.bass_adapt
+            fall = rise / BASS_BASELINE_FALL
+            if bass > self._bass_baseline:
+                self._bass_baseline = min(
+                    bass, self._bass_baseline + rise)
+            else:
+                self._bass_baseline = max(
+                    bass, self._bass_baseline - fall)
+        else:
+            self._bass_baseline = 0.0
+
+        floor = max(BASS_SILENCE_FLOOR, self._bass_baseline)
+        span = max(self.bass_threshold, 0.05)
+        target = _clamp((bass - floor) / span, 0.0, 1.0)
+        if target > self.bass:
+            self.bass = target
+        else:
+            self.bass += (target - self.bass) * min(
+                1.0, interval / self.bass_release)
+        return self.bass
+
+    def update_settings(self, spectrum=None, agc=None, attack=None,
+                        release=None, beat_flash=None, beat_sensitivity=None,
+                        floor_db=None, ceiling_db=None,
+                        bass_threshold=None, bass_adapt=None,
+                        bass_release=None):
+        """Reconfigure the analysis without restarting the capture.
+
+        The desktop manager pushes settings here as they are edited, so a
+        change is visible on the strip before anything is written to disk.
+        """
+        if beat_sensitivity is not None:
+            self.beat_sensitivity = _clamp(beat_sensitivity, 1.05, 3.0)
+        if beat_flash is not None:
+            self.beat_flash = bool(beat_flash)
+        if floor_db is not None:
+            self.floor_db = float(floor_db)
+        if ceiling_db is not None:
+            self.ceiling_db = float(ceiling_db)
+        if bass_threshold is not None:
+            self.bass_threshold = _clamp(float(bass_threshold), 0.0, 0.9)
+        if bass_adapt is not None:
+            self.bass_adapt = max(float(bass_adapt), 0.0)
+        if bass_release is not None:
+            self.bass_release = max(float(bass_release), 0.02)
+
+        if spectrum is None:
+            spectrum = self.analyser is not None
+        if not spectrum:
+            self.analyser = None
+            self.spectrum = False
+            return
+        if self.analyser is None:
+            self.analyser = SpectrumAnalyser(
+                agc=agc or "normal",
+                attack=0.7 if attack is None else attack,
+                release=0.25 if release is None else release,
+            )
+        else:
+            if agc is not None:
+                self.analyser.agc = agc if agc in AGC_DECAY else "off"
+            if attack is not None:
+                self.analyser.attack = _clamp(attack, 0.05, 1.0)
+            if release is not None:
+                self.analyser.release = _clamp(release, 0.05, 1.0)
+        self.spectrum = True
 
     @staticmethod
     def _bass(bands):

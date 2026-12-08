@@ -164,6 +164,36 @@ class ValidateSettingsTests(unittest.TestCase):
         self.assertFalse(result["beat_flash"])
         self.assertEqual(result["beat_sensitivity"], 2.0)
 
+    def test_accepts_the_bass_mode(self):
+        result = admin_helper.validate_settings(
+            dict(self.settings, audio_mode="Bass"))
+        self.assertEqual(result["audio_mode"], "bass")
+
+    def test_bass_tuning_survives_a_manager_save(self):
+        # The bass knobs are config-file/CLI only, so saving from the
+        # manager must not drop them.
+        original = (b"[steamos-wled]\n"
+                    b"audio_mode = bass\n"
+                    b"audio_bass_threshold = 0.2\n"
+                    b"audio_bass_adapt = 3\n"
+                    b"audio_bass_release = 0.5\n")
+        settings = admin_helper.validate_settings({
+            "output_mode": "wled",
+            "wled_host": "192.168.1.50",
+            "wled_port": "21324",
+            "num_leds": "17",
+            "usb_device": "/dev/ttyACM0",
+            "usb_baud": "115200",
+            "usb_protocol": "adalight",
+        })
+        data = admin_helper._config_bytes(settings, original)
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(data.decode("utf-8"))
+        section = "steamos-wled"
+        self.assertEqual(parser.get(section, "audio_bass_threshold"), "0.2")
+        self.assertEqual(parser.get(section, "audio_bass_adapt"), "3")
+        self.assertEqual(parser.get(section, "audio_bass_release"), "0.5")
+
     def test_spectrum_defaults_are_applied_to_older_settings(self):
         result = admin_helper.validate_settings(self.settings)
         self.assertEqual(result["audio_palette"], "spectrum")

@@ -33,6 +33,7 @@ import system_state  # noqa: E402
 from overlays import (  # noqa: E402
     OverlayConfig,
     apply_beat,
+    render_bass,
     render_spectrum,
     render_vu,
 )
@@ -47,7 +48,7 @@ class NullOverlays(object):
     """Stands in for the overlay manager: the probe only wants the analysis."""
 
     def update_audio(self, level, peak=0.0, now=None, spectrum=None,
-                     beat=0.0):
+                     beat=0.0, bass=None):
         pass
 
 
@@ -159,7 +160,8 @@ def build_monitor(config, clock=None):
     return system_state.AudioMonitor(
         NullOverlays(),
         detect=lambda: "probe",
-        spectrum=(config.audio_mode == "spectrum" or config.beat_flash),
+        spectrum=(config.audio_mode in ("spectrum", "bass")
+                  or config.beat_flash),
         agc=config.spectrum_agc,
         attack=config.spectrum_attack,
         release=config.spectrum_release,
@@ -167,13 +169,18 @@ def build_monitor(config, clock=None):
         beat_sensitivity=config.beat_sensitivity,
         floor_db=config.audio_level_floor,
         ceiling_db=config.audio_level_ceiling,
+        bass_threshold=config.audio_bass_threshold,
+        bass_adapt=config.audio_bass_adapt,
+        bass_release=config.audio_bass_release,
         clock=clock,
     )
 
 
 def describe(monitor, config, num_leds):
     bands = monitor.analyser.raw if monitor.analyser else None
-    if config.audio_mode == "spectrum" and bands:
+    if config.audio_mode == "bass":
+        frame = render_bass(num_leds, config, monitor.bass)
+    elif config.audio_mode == "spectrum" and bands:
         frame = render_spectrum(num_leds, config, bands)
     else:
         frame = render_vu(num_leds, config, monitor.level, monitor.peak)
@@ -181,6 +188,8 @@ def describe(monitor, config, num_leds):
         frame = apply_beat(frame, monitor.last_beat)
     line = "%s %s %s" % (level_meter(monitor.level), band_meter(bands),
                          strip_meter(frame))
+    if config.audio_mode == "bass":
+        line += "  BASS %.2f" % monitor.bass
     if monitor.last_beat > 0:
         line += "  BEAT %.2f" % monitor.last_beat
     return line
@@ -194,7 +203,8 @@ def main(argv=None):
     parser.add_argument("--config", default=None,
                         help="bridge config to read settings from")
     parser.add_argument("--mode", default=None,
-                        choices=("gradient", "solid", "pulse", "spectrum"),
+                        choices=("gradient", "solid", "pulse", "spectrum",
+                                 "bass"),
                         help="override audio_mode")
     parser.add_argument("--leds", type=int, default=17,
                         help="strip length to draw (default 17)")

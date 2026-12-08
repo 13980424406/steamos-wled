@@ -26,6 +26,7 @@ hardware. Callers inject the clock through ``now=`` arguments.
 """
 
 import colorsys
+import logging
 import math
 import time
 
@@ -35,6 +36,8 @@ import time
 # Higher wins. Events always outrank state layers so a shutdown, a
 # suspend, or an achievement can never be delayed by a temperature read.
 # ---------------------------------------------------------------------------
+log = logging.getLogger("steamos_wled_overlays")
+
 PRIORITY_SHUTDOWN = 100
 PRIORITY_SUSPEND = 95
 PRIORITY_RESUME = 90
@@ -55,6 +58,58 @@ STATE_TEMPERATURE = "temperature"
 STATE_AUDIO = "audio"
 
 GOVERNING_STEAM = "steam"
+
+# Settings the running bridge may accept at runtime (the audio tab in the
+# desktop manager pushes these so a change is visible before saving).
+AUDIO_RUNTIME_KEYS = (
+    "audio_overlay", "audio_threshold", "audio_release", "audio_mode",
+    "audio_direction", "audio_color_low", "audio_color_high",
+    "audio_solid_color", "audio_palette", "spectrum_gain", "spectrum_gamma",
+    "spectrum_agc", "spectrum_attack", "spectrum_release",
+    "beat_flash", "beat_sensitivity",
+    "audio_level_floor", "audio_level_ceiling",
+    "audio_bass_threshold", "audio_bass_adapt", "audio_bass_release",
+)
+AUDIO_CHOICE_KEYS = {
+    "audio_mode": ("gradient", "solid", "pulse", "spectrum", "bass"),
+    "audio_direction": ("ltr", "rtl", "center"),
+    "audio_palette": ("spectrum", "hue", "ratio"),
+    "spectrum_agc": ("off", "normal", "vivid", "lazy"),
+}
+AUDIO_NUMBER_KEYS = (
+    "audio_threshold", "audio_release", "spectrum_gain", "spectrum_gamma",
+    "spectrum_attack", "spectrum_release", "beat_sensitivity",
+    "audio_level_floor", "audio_level_ceiling",
+    "audio_bass_threshold", "audio_bass_adapt", "audio_bass_release",
+)
+AUDIO_BOOLEAN_KEYS = ("audio_overlay", "beat_flash")
+AUDIO_COLOR_KEYS = ("audio_color_low", "audio_color_high",
+                    "audio_solid_color")
+AUDIO_ATTRIBUTES = {
+    "audio_overlay": "audio_enabled",
+    "audio_threshold": "audio_threshold",
+    "audio_release": "audio_release",
+    "audio_mode": "audio_mode",
+    "audio_direction": "audio_direction",
+    "audio_color_low": "audio_color_low",
+    "audio_color_high": "audio_color_high",
+    "audio_solid_color": "audio_solid_color",
+    "audio_palette": "audio_palette",
+    "spectrum_gain": "spectrum_gain",
+    "spectrum_gamma": "spectrum_gamma",
+    "spectrum_agc": "spectrum_agc",
+    "spectrum_attack": "spectrum_attack",
+    "spectrum_release": "spectrum_release",
+    "beat_flash": "beat_flash",
+    "beat_sensitivity": "beat_sensitivity",
+    "audio_level_floor": "audio_level_floor",
+    "audio_level_ceiling": "audio_level_ceiling",
+    "audio_bass_threshold": "audio_bass_threshold",
+    "audio_bass_adapt": "audio_bass_adapt",
+    "audio_bass_release": "audio_bass_release",
+}
+_TRUE_WORDS = ("1", "true", "yes", "on")
+_FALSE_WORDS = ("0", "false", "no", "off")
 
 LAYER_NAMES = (
     EVENT_SHUTDOWN, EVENT_SUSPEND, EVENT_RESUME, EVENT_ACHIEVEMENT,
@@ -466,6 +521,22 @@ def render_vu(num_leds, config, level, peak):
     return frame
 
 
+def render_bass(num_leds, config, level):
+    """Whole strip on/off with the bass (the "subwoofer" look).
+
+    Every LED shows the same colour, so the strip reads as one light that
+    slams on with the kick and blacks out between hits. ``level`` already
+    has the adaptive threshold applied by the monitor.
+    """
+    if num_leds <= 0:
+        return []
+    brightness = clamp(level, 0.0, 1.0)
+    if brightness <= 0.0:
+        return [BLACK] * num_leds
+    color = _scale(config.audio_solid_color, brightness)
+    return [color] * num_leds
+
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -520,6 +591,9 @@ class OverlayConfig(object):
         self.beat_sensitivity = 1.35
         self.audio_level_floor = -46.0
         self.audio_level_ceiling = -6.0
+        self.audio_bass_threshold = 0.35
+        self.audio_bass_adapt = 6.0
+        self.audio_bass_release = 0.25
 
         for key, value in values.items():
             if hasattr(self, key):
@@ -611,7 +685,8 @@ class OverlayConfig(object):
         config.audio_release = _to_float(
             mapping.get("audio_release"), config.audio_release, 0.0, 30.0)
         config.audio_mode = _to_choice(
-            mapping.get("audio_mode"), ("gradient", "solid", "pulse", "spectrum"),
+            mapping.get("audio_mode"),
+            ("gradient", "solid", "pulse", "spectrum", "bass"),
             config.audio_mode)
         config.audio_direction = _to_choice(
             mapping.get("audio_direction"), ("ltr", "rtl", "center"),
@@ -648,6 +723,15 @@ class OverlayConfig(object):
             -24.0, 0.0)
         if config.audio_level_ceiling <= config.audio_level_floor + 6.0:
             config.audio_level_ceiling = config.audio_level_floor + 6.0
+        config.audio_bass_threshold = _to_float(
+            mapping.get("audio_bass_threshold"), config.audio_bass_threshold,
+            0.0, 0.9)
+        config.audio_bass_adapt = _to_float(
+            mapping.get("audio_bass_adapt"), config.audio_bass_adapt,
+            0.0, 60.0)
+        config.audio_bass_release = _to_float(
+            mapping.get("audio_bass_release"), config.audio_bass_release,
+            0.02, 5.0)
         return config
 
 
@@ -672,6 +756,7 @@ class _Layer(object):
         self.level = 0.0
         self.peak = 0.0
         self.spectrum = []
+        self.bass = 0.0
         self.beat = 0.0
         self.beat_at = None
         self.hue_phase = 0.0
@@ -695,6 +780,7 @@ class OverlayManager(object):
         }
         self._states[STATE_TEMPERATURE].release = self.config.temp_release
         self._states[STATE_AUDIO].release = self.config.audio_release
+        self._config_listeners = []
         self._governing = GOVERNING_STEAM
         # Set when a suspend/shutdown animation finishes: the strip must
         # stay dark until something explicitly wakes it. Returning to the
@@ -706,6 +792,97 @@ class OverlayManager(object):
     # -- clock ---------------------------------------------------------
     def now(self, now=None):
         return self._clock() if now is None else now
+
+    # -- runtime settings ----------------------------------------------
+    def add_config_listener(self, listener):
+        """Register a callback fired after audio settings change at runtime."""
+        if listener not in self._config_listeners:
+            self._config_listeners.append(listener)
+
+    def apply_audio_settings(self, mapping):
+        """Apply audio settings to a running strip, without a restart.
+
+        Only audio keys are touched, each one is checked here, and the
+        accepted values still go through the config-file validation. A
+        typo from the manager or from ``led_event.py`` therefore leaves
+        the previous value in place instead of resetting it to a default.
+
+        Returns ``{key: applied_value}`` for the keys that were used.
+        """
+        if not isinstance(mapping, dict):
+            return {}
+
+        accepted = {}
+        for key in AUDIO_RUNTIME_KEYS:
+            if key not in mapping:
+                continue
+            value = mapping[key]
+            if key in AUDIO_CHOICE_KEYS:
+                if str(value).strip().lower() not in AUDIO_CHOICE_KEYS[key]:
+                    continue
+            elif key in AUDIO_NUMBER_KEYS:
+                try:
+                    float(str(value).strip())
+                except (TypeError, ValueError):
+                    continue
+            elif key in AUDIO_BOOLEAN_KEYS:
+                if str(value).strip().lower() not in _TRUE_WORDS + _FALSE_WORDS:
+                    continue
+            elif key in AUDIO_COLOR_KEYS:
+                if len(str(value).split(",")) != 3:
+                    continue
+            accepted[key] = value
+        if not accepted:
+            return {}
+
+        current = {
+            "audio_overlay": "true" if self.config.audio_enabled else "false",
+            "audio_threshold": self.config.audio_threshold,
+            "audio_release": self.config.audio_release,
+            "audio_mode": self.config.audio_mode,
+            "audio_direction": self.config.audio_direction,
+            "audio_color_low": self.config.audio_color_low,
+            "audio_color_high": self.config.audio_color_high,
+            "audio_solid_color": self.config.audio_solid_color,
+            "audio_palette": self.config.audio_palette,
+            "spectrum_gain": self.config.spectrum_gain,
+            "spectrum_gamma": self.config.spectrum_gamma,
+            "spectrum_agc": self.config.spectrum_agc,
+            "spectrum_attack": self.config.spectrum_attack,
+            "spectrum_release": self.config.spectrum_release,
+            "beat_flash": "true" if self.config.beat_flash else "false",
+            "beat_sensitivity": self.config.beat_sensitivity,
+            "audio_level_floor": self.config.audio_level_floor,
+            "audio_level_ceiling": self.config.audio_level_ceiling,
+            "audio_bass_threshold": self.config.audio_bass_threshold,
+            "audio_bass_adapt": self.config.audio_bass_adapt,
+            "audio_bass_release": self.config.audio_bass_release,
+        }
+        current.update(accepted)
+        validated = OverlayConfig.from_mapping(current)
+
+        applied = {}
+        for key in accepted:
+            attribute = AUDIO_ATTRIBUTES[key]
+            value = getattr(validated, attribute)
+            setattr(self.config, attribute, value)
+            applied[key] = value
+        self._states[STATE_AUDIO].release = self.config.audio_release
+        if not self.config.audio_enabled:
+            # The monitor is about to stop, so nothing will call
+            # update_audio() again: release the layer here or the last
+            # audio frame would stay on the strip forever.
+            layer = self._states[STATE_AUDIO]
+            layer.latched = False
+            layer.last_active = None
+            layer.started = None
+
+        for listener in list(self._config_listeners):
+            try:
+                listener(self.config)
+            except Exception as exc:  # a bad listener must not stop the strip
+                log.debug("Config listener failed: %s", exc)
+        return applied
 
     # -- base frame ----------------------------------------------------
     def set_base(self, pixels, now=None):
@@ -864,7 +1041,7 @@ class OverlayManager(object):
         return self._state_is_active(layer, now)
 
     def update_audio(self, level, peak=0.0, now=None, spectrum=None,
-                     beat=0.0):
+                     beat=0.0, bass=None):
         """Feed one audio level sample; returns True while active."""
         now = self.now(now)
         layer = self._states[STATE_AUDIO]
@@ -886,6 +1063,8 @@ class OverlayManager(object):
         if beat and beat > 0:
             layer.beat = clamp(beat, 0.0, 1.0)
             layer.beat_at = now
+        if bass is not None:
+            layer.bass = clamp(bass, 0.0, 1.0)
         self._state_latch(layer, level >= self.config.audio_threshold, now)
         return self._state_is_active(layer, now)
 
@@ -942,6 +1121,8 @@ class OverlayManager(object):
         if self.config.audio_mode == "spectrum":
             frame = render_spectrum(self.num_leds, self.config,
                                     layer.spectrum, layer.hue_phase)
+        elif self.config.audio_mode == "bass":
+            frame = render_bass(self.num_leds, self.config, layer.bass)
         else:
             frame = render_vu(self.num_leds, self.config, layer.level,
                               layer.peak)

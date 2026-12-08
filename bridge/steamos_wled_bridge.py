@@ -148,6 +148,9 @@ OVERLAY_DEFAULTS = {
     "beat_sensitivity": "1.35",
     "audio_level_floor": "-46",
     "audio_level_ceiling": "-6",
+    "audio_bass_threshold": "0.35",
+    "audio_bass_adapt": "6.0",
+    "audio_bass_release": "0.25",
 }
 
 # Wiring for the event sources; kept separate from the layer settings
@@ -310,15 +313,21 @@ class OverlayTicker:
     animation would freeze mid-sweep or a temperature color would stay
     up forever after the CPU cooled down. The ticker only sends while an
     overlay owns the strip (or on the frame that hands it back), so an
-    idle bridge costs nothing but a 30 Hz clock check.
+    idle bridge costs nothing but a clock check.
+
+    The audio layer is refreshed at the audio rate instead of 30 Hz: the
+    analysis produces a new level every 20 ms, and sampling that at 30 Hz
+    is exactly what made the bars look like they were stepping.
     """
 
     INTERVAL = 1.0 / 30.0
+    AUDIO_INTERVAL = 1.0 / 50.0
 
     def __init__(self, sender, overlays, interval=INTERVAL):
         self.sender = sender
         self.overlays = overlays
         self.interval = interval
+        self.audio_interval = self.AUDIO_INTERVAL
         self._was_overlay = False
         self._stop = threading.Event()
         self._thread = threading.Thread(
@@ -333,9 +342,17 @@ class OverlayTicker:
         if self._thread.is_alive():
             self._thread.join(timeout)
 
+    def _current_interval(self):
+        try:
+            if self.overlays.state_active("audio"):
+                return self.audio_interval
+        except Exception:
+            pass
+        return self.interval
+
     def _run(self):
         failures = 0
-        while not self._stop.wait(self.interval):
+        while not self._stop.wait(self._current_interval()):
             try:
                 self._tick()
                 failures = 0
@@ -962,6 +979,64 @@ def _request_shutdown(signum, frame):
     raise _ShutdownRequested()
 
 
+class AudioRuntime(object):
+    """Owns the audio monitor so its settings can change at runtime."""
+
+    def __init__(self, overlays):
+        self.overlays = overlays
+        self.monitor = None
+        if overlays.config.audio_enabled:
+            self._start_monitor()
+
+    def _options(self):
+        config = self.overlays.config
+        return dict(
+            # The bass bands drive beat detection and the bass mode, so the
+            # filter bank is needed whenever the strip reacts to bass, not
+            # only in spectrum mode.
+            spectrum=(config.audio_mode in ("spectrum", "bass")
+                      or config.beat_flash),
+            agc=config.spectrum_agc,
+            attack=config.spectrum_attack,
+            release=config.spectrum_release,
+            beat_flash=config.beat_flash,
+            beat_sensitivity=config.beat_sensitivity,
+            floor_db=config.audio_level_floor,
+            ceiling_db=config.audio_level_ceiling,
+            bass_threshold=config.audio_bass_threshold,
+            bass_adapt=config.audio_bass_adapt,
+            bass_release=config.audio_bass_release,
+        )
+
+    def _start_monitor(self):
+        self.monitor = AudioMonitor(self.overlays, **self._options()).start()
+
+    def apply(self, settings):
+        """Apply audio settings coming from the event socket."""
+        applied = self.overlays.apply_audio_settings(settings)
+        if not applied:
+            return applied
+        config = self.overlays.config
+        if not config.audio_enabled:
+            if self.monitor is not None:
+                self.monitor.stop()
+                self.monitor = None
+            return applied
+        if self.monitor is None:
+            self._start_monitor()
+        else:
+            self.monitor.update_settings(**self._options())
+        return applied
+
+    def stop(self):
+        if self.monitor is not None:
+            try:
+                self.monitor.stop()
+            except Exception as exc:
+                log.debug("Stopping the audio monitor failed: %s", exc)
+            self.monitor = None
+
+
 def _start_event_sources(overlays, event_config, wled_host):
     """Start the optional event sources. Returns (sources, power)."""
     sources = []
@@ -981,26 +1056,13 @@ def _start_event_sources(overlays, event_config, wled_host):
 
     if overlays.config.temp_enabled:
         sources.append(TemperatureMonitor(overlays).start())
-    if overlays.config.audio_enabled:
-        sources.append(AudioMonitor(
-            overlays,
-            # The bass bands drive beat detection, so the filter bank is
-            # needed whenever the strip flashes on the beat, not only in
-            # spectrum mode.
-            spectrum=(overlays.config.audio_mode == "spectrum"
-                      or overlays.config.beat_flash),
-            agc=overlays.config.spectrum_agc,
-            attack=overlays.config.spectrum_attack,
-            release=overlays.config.spectrum_release,
-            beat_flash=overlays.config.beat_flash,
-            beat_sensitivity=overlays.config.beat_sensitivity,
-            floor_db=overlays.config.audio_level_floor,
-            ceiling_db=overlays.config.audio_level_ceiling,
-        ).start())
+    audio = AudioRuntime(overlays)
+    sources.append(audio)
 
     if _config_bool(event_config.get("event_socket_enabled"), True):
         path = event_config.get("event_socket") or DEFAULT_SOCKET
-        server = EventSocketServer(overlays, path=path)
+        server = EventSocketServer(overlays, path=path,
+                                   on_config=audio.apply)
         if server.start():
             sources.append(server)
     return sources, power

@@ -88,7 +88,7 @@ DEFAULTS = {
 }
 OUTPUT_MODE_CODES = ("wled", "usb", "both")
 OVERLAY_MODE_CODES = ("preempt", "blend", "idle_only", "off")
-AUDIO_MODE_CODES = ("gradient", "solid", "pulse", "spectrum")
+AUDIO_MODE_CODES = ("gradient", "solid", "pulse", "spectrum", "bass")
 AUDIO_PALETTE_CODES = ("spectrum", "hue", "ratio")
 SPECTRUM_AGC_CODES = ("off", "normal", "vivid", "lazy")
 AUDIO_DIRECTION_CODES = ("ltr", "rtl", "center")
@@ -114,6 +114,28 @@ def _as_bool(value, default=False):
     if text in ("0", "false", "no", "off"):
         return False
     return default
+
+
+def _as_float(value, default):
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def audio_preview_command(settings):
+    """Build the socket line that applies audio settings live.
+
+    Values must not contain spaces: the bridge parses the line with
+    ``split()``, so a stray space would be read as a second key.
+    """
+    pairs = []
+    for key, value in sorted(settings.items()):
+        text = "%g" % value if isinstance(value, float) else str(value)
+        if not text or any(character.isspace() for character in text):
+            raise ValueError("setting %s contains whitespace" % key)
+        pairs.append("%s=%s" % (key, text))
+    return "config " + " ".join(pairs)
 
 
 def _decode_config_bytes(raw):
@@ -202,6 +224,8 @@ class Manager(tk.Tk):
         self.resizable(False, False)
         self._busy = False
         self._config_load_failed = False
+        self._live_job = None
+        self._ready = False
         self._build_ui()
         if self._language_preference_error is not None:
             messagebox.showwarning(
@@ -424,8 +448,10 @@ class Manager(tk.Tk):
         row += 1
         self._entry(parent, row, "temp_indicator_leds", self.temp_indicator)
         row += 1
-        self._check(parent, row, "audio_overlay", self.audio_enabled,
-                    columnspan=3, pady=(10, 3))
+        self.audio_enabled_check = self._check(
+            parent, row, "audio_overlay", self.audio_enabled,
+            columnspan=3, pady=(10, 3))
+        self.audio_enabled_check.configure(command=self._schedule_live_preview)
         row += 1
         self.audio_mode_combo = self._code_combo(
             parent, row, "audio_mode", self.audio_mode,
@@ -457,10 +483,21 @@ class Manager(tk.Tk):
         row += 1
         self._entry(parent, row, "spectrum_release", self.audio_fall)
         row += 1
-        self._check(parent, row, "beat_flash", self.beat_enabled,
-                    columnspan=3, pady=(10, 3))
+        self.beat_flash_check = self._check(
+            parent, row, "beat_flash", self.beat_enabled,
+            columnspan=3, pady=(10, 3))
+        self.beat_flash_check.configure(command=self._schedule_live_preview)
         row += 1
         self._entry(parent, row, "beat_sensitivity", self.beat_sensitivity)
+        row += 1
+        for variable in (self.audio_release, self.audio_attack,
+                         self.audio_fall, self.beat_sensitivity):
+            variable.trace_add("write", self._schedule_live_preview)
+        self.live_status = tk.StringVar(value="")
+        row += 1
+        ttk.Label(parent, textvariable=self.live_status, wraplength=520,
+                  justify="left").grid(row=row, column=0, columnspan=3,
+                                       sticky="w", pady=(6, 0))
 
     def _add_text_widget(self, key, widget):
         self._text_widgets[key] = widget
@@ -536,21 +573,25 @@ class Manager(tk.Tk):
         self._audio_mode_value = self._code_from_label(
             self.audio_mode, AUDIO_MODE_CODES,
             "audio_", self._audio_mode_value)
+        self._schedule_live_preview()
 
     def _audio_direction_changed(self, _event=None):
         self._audio_direction_value = self._code_from_label(
             self.audio_direction, ("ltr", "rtl", "center"),
             "dir_", self._audio_direction_value)
+        self._schedule_live_preview()
 
     def _audio_palette_changed(self, _event=None):
         self._audio_palette_value = self._code_from_label(
             self.audio_palette, AUDIO_PALETTE_CODES,
             "palette_", self._audio_palette_value)
+        self._schedule_live_preview()
 
     def _audio_agc_changed(self, _event=None):
         self._audio_agc_value = self._code_from_label(
             self.audio_agc, SPECTRUM_AGC_CODES,
             "agc_", self._audio_agc_value)
+        self._schedule_live_preview()
 
     def _detect_wled(self):
         current = self.wled_host.get().strip()
@@ -589,13 +630,56 @@ class Manager(tk.Tk):
             parent=self,
         )
 
+    def _audio_live_payload(self):
+        """The audio settings the running bridge should adopt right now."""
+        return {
+            "audio_overlay": "true" if self.audio_enabled.get() else "false",
+            "audio_mode": self._audio_mode_value,
+            "audio_direction": self._audio_direction_value,
+            "audio_release": "%g" % _as_float(self.audio_release.get(), 0.8),
+            "audio_palette": self._audio_palette_value,
+            "spectrum_agc": self._audio_agc_value,
+            "spectrum_attack": "%g" % _as_float(self.audio_attack.get(), 0.7),
+            "spectrum_release": "%g" % _as_float(self.audio_fall.get(), 0.25),
+            "beat_flash": "true" if self.beat_enabled.get() else "false",
+            "beat_sensitivity": "%g" % _as_float(
+                self.beat_sensitivity.get(), 1.35),
+        }
+
+    def _schedule_live_preview(self, *_args):
+        """Debounce edits so dragging a value does not flood the socket."""
+        if not getattr(self, "_ready", False) or self._busy:
+            return
+        if self._live_job is not None:
+            try:
+                self.after_cancel(self._live_job)
+            except Exception:
+                pass
+        self._live_job = self.after(250, self._send_live_preview)
+
+    def _send_live_preview(self):
+        self._live_job = None
+        if not getattr(self, "_ready", False):
+            return
+        settings = self._audio_live_payload()
+        try:
+            self._send_socket(audio_preview_command(settings))
+        except (OSError, ValueError) as exc:
+            self.live_status.set(translate(
+                self.language, "live_preview_offline", detail=exc))
+            return
+        self.live_status.set(translate(self.language, "live_preview_sent"))
+
+    def _send_socket(self, text):
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            client.sendto(text.encode("utf-8"), EVENT_SOCKET)
+        finally:
+            client.close()
+
     def _send_event(self, event):
         try:
-            client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-            try:
-                client.sendto(event.encode("utf-8"), EVENT_SOCKET)
-            finally:
-                client.close()
+            self._send_socket(event)
         except OSError as exc:
             messagebox.showwarning(
                 translate(self.language, "detect_title"),
@@ -779,6 +863,7 @@ class Manager(tk.Tk):
             self.save_button.configure(state="disabled")
         if self.has_autostart:
             self.autostart.set(_autostart_enabled())
+        self._ready = True
 
     def _refresh_status(self):
         try:

@@ -71,7 +71,7 @@ def parse_command(text):
     """Parse one socket command.
 
     Returns a dict with ``action`` and optional ``event``/``color``/
-    ``duration``, or None when the line is not a valid command.
+    ``duration``/``settings``, or None when the line is not valid.
     """
     if not isinstance(text, str):
         return None
@@ -82,6 +82,17 @@ def parse_command(text):
 
     if action in ("clear", "status", "ping"):
         return {"action": action}
+
+    if action == "config":
+        settings = {}
+        for argument in parts[1:]:
+            key, separator, value = argument.partition("=")
+            if not separator or not key.strip():
+                return None
+            settings[key.strip()] = value.strip()
+        if not settings:
+            return None
+        return {"action": "config", "settings": settings}
 
     if action not in TRIGGER_EVENTS:
         return None
@@ -144,10 +155,15 @@ def classify_notification(summary, body, app_name="", desktop_entry="",
 class EventSocketServer(object):
     """Datagram socket accepting overlay commands from local processes."""
 
-    def __init__(self, overlays, path=DEFAULT_SOCKET, mode=SOCKET_MODE):
+    def __init__(self, overlays, path=DEFAULT_SOCKET, mode=SOCKET_MODE,
+                 on_config=None):
         self.overlays = overlays
         self.path = path
         self.mode = mode
+        # Called with a {config_key: value} dict; returns what was applied.
+        # The bridge wires this to the live audio runtime so the manager can
+        # show a change without writing the config or restarting.
+        self._on_config = on_config
         self._stop = threading.Event()
         self._sock = None
         self._thread = None
@@ -252,6 +268,25 @@ class EventSocketServer(object):
             return
         if action == "ping":
             self._reply(address, {"ok": True})
+            return
+        if action == "config":
+            if self._on_config is None:
+                self._reply(address, {"ok": False, "error": "disabled"})
+                return
+            try:
+                applied = self._on_config(command["settings"])
+            except Exception as exc:
+                log.info("Runtime config rejected (%s)", exc)
+                self._reply(address, {"ok": False, "error": str(exc)})
+                return
+            if not applied:
+                self._reply(address, {"ok": False,
+                                      "error": "no setting accepted"})
+                return
+            log.info("Runtime config applied: %s", ", ".join(
+                "%s=%s" % item for item in sorted(applied.items())))
+            self._reply(address, {"ok": True, "applied": applied})
+            return
 
     def _reply(self, address, payload):
         sock = self._sock

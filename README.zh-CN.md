@@ -309,6 +309,15 @@ printf 'achievement' | socat - UNIX-SENDTO:/run/steamos-wled/events.sock
 | `solid` | 单一颜色，点亮长度随电平变化 |
 | `pulse` | 单一颜色，整条随电平呼吸 |
 | `spectrum` | 16 个对数频段铺满灯带，颜色对应音高 |
+| `bass` | 低音炮效果：低频一响整条全亮，两拍之间全灭 |
+
+`bass` 只看前三个频段（约 40–90 Hz），把整条灯带当成一盏灯：低频强就
+全亮、低频弱就全灭。它的阈值是**自适应**的——跟随低频的缓慢包络，因此
+持续的低音或整段重低音段落不会把灯带长期钉在全亮：包络每
+`audio_bass_adapt` 秒（默认 6）上升一个满量程，灯带就在这段时间内衰减到
+全灭，下一次鼓点再猛地亮起。`audio_bass_threshold`（默认 0.35）是"比包络
+高多少算全亮"，`audio_bass_release`（默认 0.25 秒）是每一下之后的余晖。
+把 `audio_bass_adapt` 设为 0 可关闭自适应，改回绝对亮度。
 
 它**完全不依赖 Steam**：只要声音到达默认输出——本地音乐、浏览器、视频
 播放器、Steam 自身界面音——都会驱动 VU 表，Steam 未运行也照样工作，也不
@@ -332,6 +341,10 @@ printf 'achievement' | socat - UNIX-SENDTO:/run/steamos-wled/events.sock
 | `audio_level_floor`、`audio_level_ceiling` | VU 表的 dBFS 窗口（默认 −46…−6） |
 
 `beat_flash` 对所有音频模式生效，不只是 `spectrum`。
+
+无论 PipeWire 以多大的块交付数据，分析都按精确的 20 ms 分块进行；音频层
+接管灯带时，叠加层以 50 Hz（分析速率）重新合成，而不是平时的 30 Hz——
+30 Hz 去采样 50 Hz 的数据，正是"灯条在跳步"的观感来源。
 
 ### 让灯带"有节奏感"
 
@@ -363,6 +376,9 @@ printf 'achievement' | socat - UNIX-SENDTO:/run/steamos-wled/events.sock
    | 闪光抓不住底鼓 | 降低 `beat_sensitivity`（1.2），保持 `beat_flash = true` |
    | 每个镲片都闪 | 提高 `beat_sensitivity`（1.6–2.0） |
    | 灯带低端从不动 | 提高 `spectrum_gain`（1.2–1.5） |
+   | 低音炮模式想更快"松手" | 降低 `audio_bass_adapt`（3–4 秒） |
+   | 低音炮模式余晖太长 | 降低 `audio_bass_release`（0.1–0.15 秒） |
+   | 低音炮不够敏感 | 降低 `audio_bass_threshold`（0.2–0.25） |
 
    节拍检测只看**前三个频段**（约 40–90 Hz），而且看的是能量的*上升*而不是
    绝对电平，因此压住持续贝斯线的底鼓也能闪。
@@ -489,8 +505,21 @@ sudo ./install.sh --no-prompt --discover-wled --num-leds 64
   “已有地址 → mDNS → 本地扫描”流程）、物理 LED 数量、USB 设备/波特率/协议。
 - **事件灯效**：叠加策略（`preempt`、`blend`、`idle_only`、`off`）、通知与
   成就持续时间、启动/关机/休眠/唤醒四个动画，以及预览通知和成就的按钮。
-- **温度 / 音频**：两个状态层、阈值、温度指示灯珠数、VU 模式/方向，以及
-  静音后的保持时间。
+- **温度 / 音频**：两个状态层、阈值、温度指示灯珠数、VU 模式/方向、静音后
+  的保持时间、频谱配色/自动增益/上升下落速度，以及节拍检测。
+
+音频类选项**改动即生效**，无需保存：管理器在 250 ms 防抖后，通过桥接程序的
+事件套接字发送一行 `config …`，因此可以边放音乐边试配色、试节拍灵敏度。
+只有点击 **Save and Apply** 才会写入 `/etc/steamos-wled.conf`；服务未运行时
+界面会直接提示，而不是静默失败。终端里也可以这样调：
+
+```sh
+python3 tools/led_event.py config audio_mode=spectrum beat_sensitivity=1.6
+python3 tools/led_event.py config audio_palette=hue spectrum_agc=vivid
+```
+
+运行时只接受音频相关键，每个键都会校验（非法值保留原设置），改动只存在于
+内存中。
 
 点击 **Save and Apply** 会验证设置、写入 `/etc/steamos-wled.conf` 并重启桥接服务；
 窗口也会显示当前服务状态。

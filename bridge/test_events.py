@@ -50,8 +50,15 @@ class TestParseCommand(unittest.TestCase):
     def test_rejects_malformed_input(self):
         for text in ("", "   ", "explode", "notification 300,0,0",
                      "notification 1,2", "achievement soon",
-                     "suspend 0.001", "suspend 1000"):
+                     "suspend 0.001", "suspend 1000",
+                     "config", "config broken", "config =value"):
             self.assertIsNone(parse_command(text), text)
+
+    def test_config_command_carries_settings(self):
+        command = parse_command("config audio_mode=spectrum beat_flash=false")
+        self.assertEqual(command["action"], "config")
+        self.assertEqual(command["settings"],
+                         {"audio_mode": "spectrum", "beat_flash": "false"})
 
 
 class TestClassifyNotification(unittest.TestCase):
@@ -143,6 +150,51 @@ class TestEventSocketServer(unittest.TestCase):
         reply = self._send("status", expect_reply=True)
         self.assertIn('"governing"', reply)
         self.assertIn('"mode"', reply)
+
+
+class TestRuntimeConfig(unittest.TestCase):
+    """The manager pushes audio settings here; nothing may be written."""
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.path = os.path.join(self.directory, "events.sock")
+        self.config = OverlayConfig()
+        self.config.audio_enabled = True
+        self.manager = OverlayManager(8, self.config)
+        self.applied = []
+
+        def on_config(settings):
+            self.applied.append(settings)
+            return self.manager.apply_audio_settings(settings)
+
+        self.server = EventSocketServer(
+            self.manager, path=self.path, on_config=on_config)
+        self.addCleanup(self.server.stop)
+        if not self.server.start():
+            self.skipTest("UNIX datagram socket unavailable")
+
+    def test_config_command_reaches_the_overlay(self):
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(client.close)
+        client.settimeout(2.0)
+        client.sendto(b"config audio_mode=spectrum audio_palette=hue",
+                      self.path)
+        reply = client.recvfrom(4096)[0].decode("utf-8")
+        self.assertIn('"ok": true', reply)
+        self.assertEqual(self.manager.config.audio_mode, "spectrum")
+        self.assertEqual(self.manager.config.audio_palette, "hue")
+
+    def test_config_without_handler_is_refused(self):
+        server = EventSocketServer(self.manager, path=self.path + "2")
+        self.addCleanup(server.stop)
+        if not server.start():
+            self.skipTest("UNIX datagram socket unavailable")
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(client.close)
+        client.settimeout(2.0)
+        client.sendto(b"config audio_mode=spectrum", self.path + "2")
+        reply = client.recvfrom(4096)[0].decode("utf-8")
+        self.assertIn('"ok": false', reply)
 
 
 if __name__ == "__main__":
