@@ -409,9 +409,11 @@ the meter, and it works with Steam closed. Nothing about it depends on the
 SteamOS identity shim.
 
 `spectrum` is a pure-Python analyser (Goertzel filter bank over a
-decimated signal, no numpy): about 55 frequency probes between 40 Hz and
-5.5 kHz, grouped into 16 log bands, roughly 0.5 ms of CPU per 20 ms chunk
-(≈2.5 % of one core while audio plays).
+decimated signal, no numpy) using two resolutions: bass bands are measured
+on a 40 ms window, where a 40 Hz bin is what separates a kick from a
+bassline, and everything above 250 Hz on a densely probed 20 ms window, so
+no tone falls between probes. That is 82 probes over 16 log bands, roughly
+1.2 ms of CPU per 20 ms chunk (≈6 % of one core while audio plays).
 
 Three groups of knobs shape how it looks, mirroring what WLED's audio
 reactive usermod exposes:
@@ -422,9 +424,48 @@ reactive usermod exposes:
 | `spectrum_agc` (`off`/`normal`/`vivid`/`lazy`) | Automatic gain control: each band is divided by its own slowly decaying peak, so quiet music still fills the strip |
 | `spectrum_attack`, `spectrum_release` | Rise fast, fall slow (0.05–1, higher = snappier) |
 | `audio_palette` (`spectrum`/`hue`/`ratio`) | Colors: fixed gradient by pitch, one hue rotating with the bass (the liveliest), or one color mixed from bass/mid/treble energy |
-| `beat_flash`, `beat_sensitivity` | Short global brightness pulse when the level jumps above its moving average |
+| `beat_flash`, `beat_sensitivity` | Short global brightness pulse on detected bass onsets |
+| `audio_level_floor`, `audio_level_ceiling` | dBFS window of the VU meter (defaults −46…−6) |
 
 `beat_flash` applies to every audio mode, not just `spectrum`.
+
+### Making it feel rhythmic
+
+If the bar looks like it is only flickering, the analysis is fine but the
+settings are wrong for the music. Three things matter:
+
+1. **Watch the numbers instead of guessing.** Run the probe on the same
+   machine, next to the same music:
+
+   ```sh
+   python3 tools/led_audio_probe.py --demo          # built-in click track
+   python3 tools/led_audio_probe.py                 # what the sink carries
+   python3 tools/led_audio_probe.py --leds 17 --mode spectrum
+   ```
+
+   It prints the 20 ms level meter, the 16 band levels and the strip that
+   would be sent, and marks every `BEAT`. If `BEAT` never appears, the
+   music has no bass transient at that level; if the level sits at full
+   scale, the dB window is too narrow.
+
+2. **Use `spectrum` for rhythm.** A VU bar only changes *length*, which
+   reads as brightness. `audio_mode = spectrum` gives one bar per band, so
+   a kick lights the left end while hi-hats light the right end.
+
+3. **Then tune, in this order:**
+
+   | Symptom | Setting |
+   | --- | --- |
+   | Bar always near full, tiny movement | raise `audio_level_floor` to −30 (or lower `audio_level_ceiling`) |
+   | Bars twitch instead of pulsing | lower `spectrum_attack` (0.5), raise `spectrum_release` (0.4) |
+   | Quiet passages look dead | `spectrum_agc = vivid`; for the opposite, `off` |
+   | Flash misses the kick | lower `beat_sensitivity` (1.2), keep `beat_flash = true` |
+   | Flash on every hi-hat | raise `beat_sensitivity` (1.6–2.0) |
+   | Bottom LEDs never move | raise `spectrum_gain` (1.2–1.5) |
+
+   Beats are detected on the *first three bands* (≈40–90 Hz) and on the
+   *rise* of their energy, not on the absolute level: a kick that lands on
+   top of a sustained bassline still flashes.
 
 There is no user setting for the capture account: the bridge **detects**
 the desktop session owner itself, from the live PipeWire/PulseAudio socket

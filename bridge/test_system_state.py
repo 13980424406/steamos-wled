@@ -97,6 +97,28 @@ class TestLevelFromSamples(unittest.TestCase):
         level = level_from_samples((1000, -1000, 1000, -1000))
         self.assertTrue(0.0 < level < 1.0)
 
+    def test_loud_mix_keeps_headroom(self):
+        """A club-level mix must not pin the bar at full scale.
+
+        Linear RMS mapped almost all music to 1.0, which is why the strip
+        only ever looked like a brightness flicker.
+        """
+        import math
+        # -12 dBFS RMS, roughly a loud master.
+        samples = [int(0.25 * 32767 * math.sin(2 * math.pi * 220 * index / 48000))
+                   for index in range(960)]
+        level = level_from_samples(samples)
+        self.assertGreater(level, 0.7)
+        self.assertLess(level, 0.95)
+
+    def test_quiet_passage_stays_visible(self):
+        import math
+        samples = [int(0.02 * 32767 * math.sin(2 * math.pi * 220 * index / 48000))
+                   for index in range(960)]
+        level = level_from_samples(samples)
+        self.assertGreater(level, 0.1)
+        self.assertLess(level, 0.4)
+
 
 class FakeOverlays(object):
     def __init__(self):
@@ -396,6 +418,56 @@ class TestBeatDetection(unittest.TestCase):
         clock[0] = 1.0
         monitor._process(self.loud())
         self.assertEqual(monitor.overlays.beats[-1], 0.0)
+
+    def kick_track(self, start):
+        """One kick per 0.5 s over a sustained bassline."""
+        import math
+        samples = []
+        for index in range(960):
+            moment = (start + index) / self.RATE
+            value = 0.15 * math.sin(2 * math.pi * 110 * moment)
+            beat = moment % 0.5
+            if beat < 0.12:
+                value += 0.8 * math.exp(-beat / 0.045) * math.sin(
+                    2 * math.pi * 55 * moment)
+            samples.append(int(value * 32767))
+        return samples
+
+    def test_kick_grid_produces_regular_beats(self):
+        """A kick on a sustained bassline must still register as a beat.
+
+        Comparing the level with its own moving average missed every kick
+        that sat on top of a bass note, so the strip flashed at random.
+        """
+        clock = [0.0]
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None, clock=lambda: clock[0])
+        for index in range(150):
+            clock[0] = index * 0.02 + 0.02
+            monitor._process(self.kick_track(index * 960))
+
+        times = [index * 0.02 for index, beat
+                 in enumerate(monitor.overlays.beats) if beat > 0.0]
+        # Six kicks fit in the 3 s of audio this test feeds.
+        self.assertGreaterEqual(len(times), 5)
+        gaps = [later - earlier for earlier, later in zip(times, times[1:])]
+        self.assertLess(max(gaps), 0.6)
+
+    def test_beat_strength_varies(self):
+        clock = [0.0]
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None, clock=lambda: clock[0])
+        for index in range(150):
+            clock[0] = index * 0.02 + 0.02
+            sample = self.kick_track(index * 960)
+            if index % 2:      # a softer second hit
+                sample = [int(value * 0.35) for value in sample]
+            monitor._process(sample)
+
+        strengths = [beat for beat in monitor.overlays.beats if beat > 0.0]
+        self.assertGreaterEqual(len(strengths), 4)
+        self.assertGreater(max(strengths) - min(strengths), 0.01)
+        self.assertLessEqual(max(strengths), 1.0)
     """Pure-python band analyser: no numpy, no FFT tables."""
 
     RATE = 48000
@@ -438,12 +510,42 @@ class TestBeatDetection(unittest.TestCase):
             self.assertLessEqual(lower, centre)
             self.assertLessEqual(centre, upper)
 
-    def test_probes_cover_the_range_densely(self):
+    def test_probes_cover_every_band(self):
+        edges = system_state.spectrum_edges()
         probes = system_state.spectrum_probes()
-        self.assertGreater(len(probes), 40)
-        self.assertEqual(probes[0], system_state.SPECTRUM_LOW_HZ)
-        gaps = [b - a for a, b in zip(probes, probes[1:])]
-        self.assertLessEqual(max(gaps), system_state.SPECTRUM_STEP_HZ)
+        self.assertEqual(probes, sorted(probes))
+        for lower, upper in zip(edges, edges[1:]):
+            inside = [p for p in probes if lower <= p < upper]
+            self.assertTrue(inside, "band %.0f-%.0f has no probe"
+                            % (lower, upper))
+
+    def test_probe_spacing_stays_dense(self):
+        edges = system_state.spectrum_edges()
+        probes = system_state.spectrum_probes()
+        for lower, upper in zip(edges, edges[1:]):
+            if upper - lower <= system_state.SPECTRUM_HIGH_PROBE_SPACING_HZ:
+                continue
+            inside = [p for p in probes if lower <= p < upper]
+            if len(inside) < 2:
+                continue
+            gaps = [b - a for a, b in zip(inside, inside[1:])]
+            self.assertLessEqual(
+                max(gaps), system_state.SPECTRUM_HIGH_PROBE_SPACING_HZ * 1.01)
+
+    def test_every_audible_tone_reaches_some_band(self):
+        """A pure tone must never fall between probes and vanish."""
+        for frequency in (60, 150, 330, 700, 1100, 1900, 2900, 4100, 5200):
+            with self.subTest(frequency=frequency):
+                levels = system_state.spectrum_levels(self.tone(frequency))
+                self.assertGreater(max(levels), 0.5)
+
+    def test_bass_lands_in_the_first_bands(self):
+        # The old linear probe grid left bands 1-2 with no probe at all,
+        # so a kick lit a band in the middle of the strip instead.
+        levels = system_state.spectrum_levels(self.tone(55, samples=1920))
+        peak = self.peak_band(levels)
+        self.assertLessEqual(peak, 3)
+        self.assertGreater(levels[peak], 0.8)
 
     def test_mid_band_tone_is_not_lost_between_centres(self):
         """A tone sitting between two band centres must still show up."""

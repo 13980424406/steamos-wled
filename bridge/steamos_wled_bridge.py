@@ -146,6 +146,8 @@ OVERLAY_DEFAULTS = {
     "spectrum_release": "0.25",
     "beat_flash": "true",
     "beat_sensitivity": "1.35",
+    "audio_level_floor": "-46",
+    "audio_level_ceiling": "-6",
 }
 
 # Wiring for the event sources; kept separate from the layer settings
@@ -982,12 +984,18 @@ def _start_event_sources(overlays, event_config, wled_host):
     if overlays.config.audio_enabled:
         sources.append(AudioMonitor(
             overlays,
-            spectrum=overlays.config.audio_mode == "spectrum",
+            # The bass bands drive beat detection, so the filter bank is
+            # needed whenever the strip flashes on the beat, not only in
+            # spectrum mode.
+            spectrum=(overlays.config.audio_mode == "spectrum"
+                      or overlays.config.beat_flash),
             agc=overlays.config.spectrum_agc,
             attack=overlays.config.spectrum_attack,
             release=overlays.config.spectrum_release,
             beat_flash=overlays.config.beat_flash,
             beat_sensitivity=overlays.config.beat_sensitivity,
+            floor_db=overlays.config.audio_level_floor,
+            ceiling_db=overlays.config.audio_level_ceiling,
         ).start())
 
     if _config_bool(event_config.get("event_socket_enabled"), True):

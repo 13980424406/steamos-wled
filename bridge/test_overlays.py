@@ -581,7 +581,7 @@ class TestSpectrumRendering(unittest.TestCase):
                          reference.compose(now=now[0]))
 
     def test_apply_beat_scales_and_clamps(self):
-        self.assertEqual(apply_beat([(100, 0, 0)], 1.0), [(190, 0, 0)])
+        self.assertEqual(apply_beat([(100, 0, 0)], 1.0), [(170, 0, 0)])
         self.assertEqual(apply_beat([(250, 250, 250)], 1.0),
                          [(255, 255, 255)])
         self.assertEqual(apply_beat([(10, 10, 10)], 0.0), [(10, 10, 10)])

@@ -72,6 +72,11 @@ MODES = (MODE_PREEMPT, MODE_BLEND, MODE_IDLE_ONLY, MODE_OFF)
 
 BLACK = (0, 0, 0)
 
+# Bands below this level are treated as silence. Without the cut a hiss
+# floor keeps every LED dimly lit, so the strip shimmers instead of
+# showing separate bars.
+SPECTRUM_CUTOFF = 0.02
+
 # How long after a suspend/shutdown fade Steam may keep publishing
 # before those frames are trusted as "the machine is awake again".
 BLACKOUT_WAKE_GRACE = 1.5
@@ -391,6 +396,10 @@ def render_spectrum(num_leds, config, spectrum, hue_phase=0.0):
         level = spectrum[lower] * (1.0 - fraction) + spectrum[upper] * fraction
         level = clamp(level * config.spectrum_gain, 0.0, 1.0)
         level = level ** config.spectrum_gamma
+        # A band that is only hiss would otherwise keep its LED dimly lit
+        # and make the whole strip shimmer; silence has to stay silent.
+        if level < SPECTRUM_CUTOFF:
+            level = 0.0
 
         if palette == "ratio":
             color = base
@@ -410,7 +419,7 @@ def apply_beat(frame, beat):
     """Add a short global brightness pulse on top of a rendered frame."""
     if beat <= 0 or not frame:
         return frame
-    factor = 1.0 + 0.9 * clamp(beat, 0.0, 1.0)
+    factor = 1.0 + 0.7 * clamp(beat, 0.0, 1.0)
     return [tuple(min(255, int(round(channel * factor))) for channel in pixel)
             for pixel in frame]
 
@@ -436,7 +445,11 @@ def render_vu(num_leds, config, level, peak):
     frame = []
     for index in range(num_leds):
         position = _audio_position(index, num_leds, config.audio_direction)
-        lit = position * (num_leds - 1) < lit_count
+        # Fractional fill gives the bar tip a moving edge instead of
+        # snapping whole LEDs on and off, which is what makes the meter
+        # read as motion rather than flicker.
+        along = position * (num_leds - 1)
+        fill = clamp(lit_count - along, 0.0, 1.0)
 
         if mode == "solid":
             color = config.audio_solid_color
@@ -444,10 +457,10 @@ def render_vu(num_leds, config, level, peak):
             color = _audio_gradient(position, config.audio_color_low,
                                     config.audio_color_high)
 
-        if lit:
-            frame.append(color)
+        if fill > 0.0:
+            frame.append(_scale(color, fill))
         elif index == peak_position and peak > 0.05:
-            frame.append(_scale(color, 180 / 255.0))
+            frame.append(_scale(color, 0.6))
         else:
             frame.append(BLACK)
     return frame
@@ -505,6 +518,8 @@ class OverlayConfig(object):
         self.spectrum_release = 0.25
         self.beat_flash = True
         self.beat_sensitivity = 1.35
+        self.audio_level_floor = -46.0
+        self.audio_level_ceiling = -6.0
 
         for key, value in values.items():
             if hasattr(self, key):
@@ -625,6 +640,14 @@ class OverlayConfig(object):
             mapping.get("beat_flash"), config.beat_flash)
         config.beat_sensitivity = _to_float(
             mapping.get("beat_sensitivity"), config.beat_sensitivity, 1.05, 3.0)
+        config.audio_level_floor = _to_float(
+            mapping.get("audio_level_floor"), config.audio_level_floor,
+            -80.0, -6.0)
+        config.audio_level_ceiling = _to_float(
+            mapping.get("audio_level_ceiling"), config.audio_level_ceiling,
+            -24.0, 0.0)
+        if config.audio_level_ceiling <= config.audio_level_floor + 6.0:
+            config.audio_level_ceiling = config.audio_level_floor + 6.0
         return config
 
 

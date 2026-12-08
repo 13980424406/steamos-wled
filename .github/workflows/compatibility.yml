@@ -30,11 +30,12 @@ jobs:
       - name: Run Python test suites
         run: |
           python3 -m unittest discover -s bridge -p 'test_*.py'
+          python3 -m unittest discover -s tools -p 'test_*.py'
           python3 -m unittest manager.test_admin_helper manager.test_i18n \
             manager.test_discovery
           python3 -m py_compile \
             manager/i18n.py manager/admin_helper.py manager/discovery.py \
-            manager/steamos_wled_manager.py
+            manager/steamos_wled_manager.py tools/led_audio_probe.py
 
   package-smoke:
     runs-on: ubuntu-latest
@@ -85,6 +86,7 @@ jobs:
               bash tests/test_installer_settings.sh
               bash tests/test_kernel_build_layout.sh
               python3 -c "import manager.steamos_wled_manager"
+              python3 -m unittest discover -s tools -p 'test_*.py'
               python3 -m unittest manager.test_admin_helper manager.test_i18n \
                 manager.test_discovery
               python3 -c "import ast, pathlib; [ast.parse(p.read_text()) for p in pathlib.Path(\"manager\").glob(\"*.py\")]"

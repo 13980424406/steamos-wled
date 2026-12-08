@@ -315,8 +315,10 @@ printf 'achievement' | socat - UNIX-SENDTO:/run/steamos-wled/events.sock
 经过 SteamOS 身份伪装。
 
 `spectrum` 是纯 Python 实现的频谱分析（对抽取后的信号做 Goertzel 滤波器组，
-不依赖 numpy）：在 40 Hz–5.5 kHz 之间约 55 个探测频率，归并为 16 个对数
-频段，每 20 ms 分块约消耗 0.5 ms CPU（播放音乐时约占单核 2.5%）。
+不依赖 numpy），使用两种分辨率：低频段在 40 ms 窗口上分析（40 Hz 的分辨率
+才能把底鼓和贝斯线分开），250 Hz 以上则在密集取点的 20 ms 窗口上分析，避免
+某个音恰好落在两个探测点之间而消失。共 82 个探测点、16 个对数频段，每
+20 ms 分块约 1.2 ms CPU（播放音乐时约占单核 6%）。
 
 可调项参照 WLED 音频 usermod 的设计：
 
@@ -326,9 +328,44 @@ printf 'achievement' | socat - UNIX-SENDTO:/run/steamos-wled/events.sock
 | `spectrum_agc`（`off`/`normal`/`vivid`/`lazy`） | 自动增益：每个频段除以自身缓慢衰减的峰值，轻音乐也能铺满 |
 | `spectrum_attack`、`spectrum_release` | 上升快、下落慢（0.05–1，越大越灵敏） |
 | `audio_palette`（`spectrum`/`hue`/`ratio`） | 配色：按频率固定渐变、低频驱动色相旋转（最"活"）、低/中/高混色 |
-| `beat_flash`、`beat_sensitivity` | 电平突增时整条短促提亮（节拍闪） |
+| `beat_flash`、`beat_sensitivity` | 检测到低频起始时整条短促提亮（节拍闪） |
+| `audio_level_floor`、`audio_level_ceiling` | VU 表的 dBFS 窗口（默认 −46…−6） |
 
 `beat_flash` 对所有音频模式生效，不只是 `spectrum`。
+
+### 让灯带"有节奏感"
+
+如果看起来只有亮度在闪，说明分析是对的，但设置不适合当前的音乐。关键有
+三点：
+
+1. **别猜，看数字。** 在同一台机器、同一首歌下运行探针：
+
+   ```sh
+   python3 tools/led_audio_probe.py --demo          # 内置鼓点测试音
+   python3 tools/led_audio_probe.py                 # 实际 sink 的声音
+   python3 tools/led_audio_probe.py --leds 17 --mode spectrum
+   ```
+
+   它会逐 20 ms 打印电平条、16 个频段电平、以及将要发送的灯带效果，并标出
+   每次 `BEAT`。如果 `BEAT` 从不出现，说明该音量下音乐里没有低频起始；如果
+   电平一直顶满，说明 dB 窗口太窄。
+
+2. **想要节奏感就用 `spectrum`。** VU 灯条只改变*长度*，观感就是亮度变化；
+   `audio_mode = spectrum` 每个频段一条，底鼓点亮左端、镲片点亮右端。
+
+3. **然后按这个顺序调：**
+
+   | 现象 | 调整 |
+   | --- | --- |
+   | 灯条几乎总是满格、变化很小 | 把 `audio_level_floor` 提到 −30（或降低 `audio_level_ceiling`） |
+   | 灯条抖动而不是脉动 | 降低 `spectrum_attack`（0.5）、提高 `spectrum_release`（0.4） |
+   | 安静段落完全没反应 | `spectrum_agc = vivid`；反之想要更真实用 `off` |
+   | 闪光抓不住底鼓 | 降低 `beat_sensitivity`（1.2），保持 `beat_flash = true` |
+   | 每个镲片都闪 | 提高 `beat_sensitivity`（1.6–2.0） |
+   | 灯带低端从不动 | 提高 `spectrum_gain`（1.2–1.5） |
+
+   节拍检测只看**前三个频段**（约 40–90 Hz），而且看的是能量的*上升*而不是
+   绝对电平，因此压住持续贝斯线的底鼓也能闪。
 
 这项没有用户配置项：桥接程序会**自动识别**桌面会话所有者——依据
 `/run/user/<uid>` 下的 PipeWire/PulseAudio 套接字，多个候选时用 logind

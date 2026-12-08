@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0+
+#
+# Copyright (C) 2026 Gildas Le Nadan
+"""Tests for the audio tuning probe.
+
+The probe is the tool you reach for when the strip "only flickers", so it
+has to stay honest: it must show the beats the bridge would act on and
+draw the strip the bridge would send.
+"""
+
+import io
+import sys
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+sys.path.insert(0, str(ROOT / "bridge"))
+sys.path.insert(0, str(TOOLS))
+
+import led_audio_probe as probe  # noqa: E402
+import system_state  # noqa: E402
+
+
+class MeterTests(unittest.TestCase):
+    def test_level_meter_fills_proportionally(self):
+        self.assertEqual(probe.level_meter(0.0, width=4), "[----]")
+        self.assertEqual(probe.level_meter(1.0, width=4), "[####]")
+        self.assertEqual(probe.level_meter(0.5, width=4), "[##--]")
+
+    def test_strip_meter_is_blank_for_a_dark_frame(self):
+        self.assertEqual(probe.strip_meter([(0, 0, 0)] * 4), "    ")
+        self.assertEqual(probe.strip_meter([(255, 255, 255)] * 2), "@@")
+        self.assertEqual(probe.strip_meter([]), "")
+
+    def test_band_meter_shows_every_band(self):
+        line = probe.band_meter([0.0] * system_state.SPECTRUM_BANDS)
+        self.assertEqual(len(line), system_state.SPECTRUM_BANDS)
+        self.assertEqual(probe.band_meter([1.0] * 16), "@" * 16)
+        self.assertEqual(probe.band_meter(None),
+                         "-" * system_state.SPECTRUM_BANDS)
+
+
+class DemoStreamTests(unittest.TestCase):
+    def test_demo_reports_beats_on_the_grid(self):
+        config = probe.OverlayConfig()
+        config.audio_mode = "spectrum"
+        beats = []
+        tempo = [0.0]
+        monitor = probe.build_monitor(config, clock=lambda: tempo[0])
+        for index in range(150):
+            tempo[0] = index * system_state.AUDIO_CHUNK_SECONDS
+            monitor._process(probe.demo_chunk(index * probe.CHUNK_SAMPLES))
+            if monitor.last_beat > 0:
+                beats.append(round(tempo[0], 2))
+
+        self.assertGreaterEqual(len(beats), 10)
+        gaps = [later - earlier for earlier, later in zip(beats, beats[1:])]
+        self.assertLess(max(gaps), 0.3)
+
+    def test_demo_strip_lights_up(self):
+        config = probe.OverlayConfig()
+        monitor = probe.build_monitor(config, clock=lambda: 0.0)
+        monitor._process(probe.demo_chunk(0))
+        line = probe.describe(monitor, config, 8)
+        self.assertIn("#", line)
+
+    def test_frames_limit_stops_the_run(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = probe.main(["--demo", "--frames", "4"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.getvalue().strip().splitlines()), 6)
+
+
+if __name__ == "__main__":
+    unittest.main()

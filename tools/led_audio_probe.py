@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0+
+#
+# Copyright (C) 2026 Gildas Le Nadan
+"""led_audio_probe.py - see what the audio overlay hears
+
+Tuning audio-reactive LEDs blind is guesswork: the strip shows one thing
+(brightness) while the analysis produces a level, sixteen bands and a beat
+decision. This prints all of them, from the same code the bridge runs, so
+a setting can be judged without staring at the bar.
+
+    python3 tools/led_audio_probe.py --demo
+    python3 tools/led_audio_probe.py --demo --mode spectrum --leds 17
+    sudo python3 tools/led_audio_probe.py          # live sink capture
+    python3 tools/led_audio_probe.py --config /etc/steamos-wled.conf
+
+``--demo`` synthesises a click track, so the tool also works on a machine
+with no PipeWire and no Steam.
+"""
+
+import argparse
+import configparser
+import math
+import random
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "bridge"))
+
+import system_state  # noqa: E402
+from overlays import (  # noqa: E402
+    OverlayConfig,
+    apply_beat,
+    render_spectrum,
+    render_vu,
+)
+
+METER_BLOCKS = " .:-=+*#%@"
+MINIMUM_DB_SPAN = 6.0
+CHUNK_SAMPLES = int(system_state.AUDIO_SAMPLE_RATE
+                    * system_state.AUDIO_CHUNK_SECONDS)
+
+
+class NullOverlays(object):
+    """Stands in for the overlay manager: the probe only wants the analysis."""
+
+    def update_audio(self, level, peak=0.0, now=None, spectrum=None,
+                     beat=0.0):
+        pass
+
+
+def level_meter(level, width=20):
+    filled = int(round(max(0.0, min(1.0, level)) * width))
+    return "[" + "#" * filled + "-" * (width - filled) + "]"
+
+
+def band_meter(levels):
+    if not levels:
+        return "-" * system_state.SPECTRUM_BANDS
+    return "".join(
+        METER_BLOCKS[min(len(METER_BLOCKS) - 1,
+                         int(level * (len(METER_BLOCKS) - 1)))]
+        for level in levels
+    )
+
+
+def strip_meter(frame):
+    if not frame:
+        return ""
+    out = []
+    for pixel in frame:
+        # Blend maximum and mean so a dim red and a dim blue look alike.
+        value = (max(pixel) + sum(pixel) / 3.0) / 2.0 / 255.0
+        out.append(METER_BLOCKS[min(len(METER_BLOCKS) - 1,
+                                    int(round(value * (len(METER_BLOCKS) - 1))))])
+    return "".join(out)
+
+
+def demo_chunk(offset, count=CHUNK_SAMPLES, seed=7):
+    """One chunk of a kick / offbeat bass / pad / hat loop."""
+    rate = system_state.AUDIO_SAMPLE_RATE
+    rng = random.Random(seed + offset)
+    samples = []
+    for index in range(count):
+        moment = (offset + index) / rate
+        value = 0.10 * math.sin(2 * math.pi * 440 * moment)
+        value += 0.07 * math.sin(2 * math.pi * 660 * moment)
+        beat = moment % 0.5
+        if beat < 0.12:
+            value += 0.85 * math.exp(-beat / 0.045) * math.sin(
+                2 * math.pi * 55 * moment)
+        offbeat = (moment - 0.25) % 0.5
+        if offbeat < 0.20:
+            value += 0.55 * math.exp(-offbeat / 0.12) * math.sin(
+                2 * math.pi * 82 * moment)
+        hat = (moment + 0.125) % 0.25
+        if hat < 0.03:
+            value += 0.12 * math.exp(-hat / 0.008) * rng.uniform(-1, 1)
+        value += 0.004 * rng.uniform(-1, 1)
+        samples.append(int(max(-1.0, min(1.0, value)) * 32767))
+    return samples
+
+
+def demo_chunks():
+    offset = 0
+    while True:
+        yield demo_chunk(offset)
+        offset += CHUNK_SAMPLES
+
+
+def live_chunks(target=None):
+    command = system_state._audio_command(target)
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    chunk_bytes = CHUNK_SAMPLES * 2
+    try:
+        while True:
+            data = process.stdout.read(chunk_bytes)
+            if not data:
+                return
+            yield system_state._unpack_s16(data)
+    finally:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+
+
+def load_config(path):
+    config = OverlayConfig()
+    if not path:
+        return config
+    try:
+        parser = configparser.ConfigParser(interpolation=None)
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            parser.read_file(handle)
+        mapping = dict(parser.items("steamos-wled"))
+    except (OSError, configparser.Error) as exc:
+        print("cannot read %s (%s); using built-in defaults" % (path, exc),
+              file=sys.stderr)
+        return config
+    try:
+        floor = float(mapping.get("audio_level_floor",
+                                  config.audio_level_floor))
+        ceiling = float(mapping.get("audio_level_ceiling",
+                                    config.audio_level_ceiling))
+    except (TypeError, ValueError):
+        floor, ceiling = config.audio_level_floor, config.audio_level_ceiling
+    if ceiling <= floor + MINIMUM_DB_SPAN:
+        # Same guard as the bridge: a window narrower than this leaves the
+        # meter stuck at either end.
+        mapping["audio_level_ceiling"] = str(floor + MINIMUM_DB_SPAN)
+    return OverlayConfig.from_mapping(mapping)
+
+
+def build_monitor(config, clock=None):
+    return system_state.AudioMonitor(
+        NullOverlays(),
+        detect=lambda: "probe",
+        spectrum=(config.audio_mode == "spectrum" or config.beat_flash),
+        agc=config.spectrum_agc,
+        attack=config.spectrum_attack,
+        release=config.spectrum_release,
+        beat_flash=config.beat_flash,
+        beat_sensitivity=config.beat_sensitivity,
+        floor_db=config.audio_level_floor,
+        ceiling_db=config.audio_level_ceiling,
+        clock=clock,
+    )
+
+
+def describe(monitor, config, num_leds):
+    bands = monitor.analyser.raw if monitor.analyser else None
+    if config.audio_mode == "spectrum" and bands:
+        frame = render_spectrum(num_leds, config, bands)
+    else:
+        frame = render_vu(num_leds, config, monitor.level, monitor.peak)
+    if monitor.last_beat > 0:
+        frame = apply_beat(frame, monitor.last_beat)
+    line = "%s %s %s" % (level_meter(monitor.level), band_meter(bands),
+                         strip_meter(frame))
+    if monitor.last_beat > 0:
+        line += "  BEAT %.2f" % monitor.last_beat
+    return line
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Show the audio levels the LED overlay would render")
+    parser.add_argument("--demo", action="store_true",
+                        help="use a synthesised click track")
+    parser.add_argument("--config", default=None,
+                        help="bridge config to read settings from")
+    parser.add_argument("--mode", default=None,
+                        choices=("gradient", "solid", "pulse", "spectrum"),
+                        help="override audio_mode")
+    parser.add_argument("--leds", type=int, default=17,
+                        help="strip length to draw (default 17)")
+    parser.add_argument("--frames", type=int, default=0,
+                        help="stop after N chunks (0 = run until Ctrl-C)")
+    args = parser.parse_args(argv)
+
+    config = load_config(args.config)
+    if args.mode:
+        config.audio_mode = args.mode
+    # The demo runs as fast as the CPU allows, so it needs a synthetic
+    # clock; a real one would put every hit inside the refractory period.
+    tempo = [0.0]
+    clock = (lambda: tempo[0]) if args.demo else None
+    monitor = build_monitor(config, clock=clock)
+
+    print("mode %s | agc %s | window %.0f..%.0f dB | beat %s"
+          % (config.audio_mode, config.spectrum_agc,
+             config.audio_level_floor, config.audio_level_ceiling,
+             "on" if config.beat_flash else "off"))
+    print("level                  bands            strip")
+    chunks = demo_chunks() if args.demo else live_chunks()
+    try:
+        for index, samples in enumerate(chunks):
+            if args.frames and index >= args.frames:
+                break
+            tempo[0] = index * system_state.AUDIO_CHUNK_SECONDS
+            monitor._process(samples)
+            print("%6.2fs %s" % (index * system_state.AUDIO_CHUNK_SECONDS,
+                                 describe(monitor, config, args.leds)))
+    except KeyboardInterrupt:
+        pass
+    except OSError as exc:
+        print("audio capture unavailable (%s); try --demo" % exc,
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

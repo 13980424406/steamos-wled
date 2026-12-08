@@ -37,9 +37,40 @@ SPECTRUM_BANDS = 16
 SPECTRUM_DECIMATION = 4
 SPECTRUM_LOW_HZ = 40.0
 SPECTRUM_HIGH_HZ = 5500.0
-SPECTRUM_STEP_HZ = 100.0
+SPECTRUM_PROBES_PER_BAND = 20
+# Bass is analysed on the long window, everything above the split on a
+# dense grid over the short tail of the chunk.
+SPECTRUM_SPLIT_HZ = 250.0
+SPECTRUM_SHORT_WINDOW_SECONDS = 0.02
+SPECTRUM_LOW_PROBE_SPACING_HZ = 25.0
+SPECTRUM_HIGH_PROBE_SPACING_HZ = 75.0
+# 20 ms is too short to resolve bass: a 55 Hz kick spreads over a whole
+# octave and lights bands it does not belong to. Two chunks of history
+# double the resolution for one extra Goertzel pass, which is what makes
+# the low end of the strip (where the beat lives) behave.
+SPECTRUM_WINDOW_SECONDS = 0.04
 SPECTRUM_FLOOR_DB = -55.0
 SPECTRUM_CEILING_DB = -12.0
+
+# Loudness window for the VU level. A club-level mix lands around -14 dBFS
+# RMS and quiet dialogue around -35 dBFS, so this window keeps both
+# readable without pinning the meter at full scale.
+AUDIO_FLOOR_DB = -46.0
+AUDIO_CEILING_DB = -6.0
+
+# Level smoothing per chunk: rise fast, fall slow. Symmetric smoothing
+# turns a drum pattern into a blurred average, which is exactly what makes
+# a VU overlay look like random flicker instead of rhythm.
+LEVEL_ATTACK = 0.85
+LEVEL_RELEASE = 0.28
+LEVEL_PEAK_FALL = 0.02
+
+# Beat detection looks for a *rise* in bass energy (an onset). A level
+# compared against a moving average misses every kick sitting on top of a
+# sustained bassline, which is most electronic music.
+BEAT_FLOOR = 0.04
+BEAT_REFRACTORY = 0.18
+BEAT_DECAY = 0.90
 
 
 def _read_int(path):
@@ -85,15 +116,25 @@ def read_max_temperature(temp_root=TEMP_PREFIX, drm_root=DRM_PREFIX,
     return max(readings) if readings else None
 
 
-def level_from_samples(samples):
-    """Map a block of signed 16-bit samples to a 0..1 VU level."""
+def level_from_samples(samples, floor_db=AUDIO_FLOOR_DB,
+                       ceiling_db=AUDIO_CEILING_DB):
+    """Map a block of signed 16-bit samples to a 0..1 VU level.
+
+    A linear RMS scale saturates on ordinary music (a full mix sits well
+    above half of full scale), which flattens away the loud/quiet
+    contrast that makes the strip feel rhythmic. Decibels keep it.
+    """
     if not samples:
         return 0.0
     total = 0
     for sample in samples:
         total += sample * sample
     rms = (total / len(samples)) ** 0.5
-    return min((rms / 32768.0) * 6.0, 1.0)
+    if rms <= 0.0:
+        return 0.0
+    decibels = 20.0 * math.log10(rms / 32768.0)
+    span = max(ceiling_db - floor_db, 1.0)
+    return _clamp((decibels - floor_db) / span, 0.0, 1.0)
 
 
 def spectrum_centres(bands=SPECTRUM_BANDS, low=SPECTRUM_LOW_HZ,
@@ -121,23 +162,39 @@ def spectrum_edges(bands=SPECTRUM_BANDS, low=SPECTRUM_LOW_HZ,
     return edges
 
 
-def spectrum_probes(low=SPECTRUM_LOW_HZ, high=SPECTRUM_HIGH_HZ,
-                    step=SPECTRUM_STEP_HZ):
+def spectrum_probes(bands=SPECTRUM_BANDS, low=None, high=None,
+                    spacing=SPECTRUM_HIGH_PROBE_SPACING_HZ,
+                    per_band=SPECTRUM_PROBES_PER_BAND):
     """Frequencies sampled inside the bands.
 
-    A single probe per log band leaves 40 % gaps between centres, so a
-    pure tone can fall between them and vanish. Probing on a fixed grid
-    keeps every tone within half a step, and taking the strongest probe
-    per band keeps a narrow tone visible instead of averaging it away.
+    The probe grid used to be linear across the whole range, so the first
+    bands (where kick and bass live) contained no probe at all: they
+    stayed dark while a neighbouring band lit up for a tone it did not
+    contain. Each band now gets probes of its own, spaced tightly enough
+    that a tone cannot slip between them and capped so the filter bank
+    stays cheap.
+
+    ``low``/``high`` restrict the probes to part of the range but the band
+    boundaries stay the global ones, so a probe always belongs to the band
+    it is scored into.
     """
+    edges = spectrum_edges(bands, SPECTRUM_LOW_HZ, SPECTRUM_HIGH_HZ)
+    lower_limit = SPECTRUM_LOW_HZ if low is None else low
+    upper_limit = SPECTRUM_HIGH_HZ if high is None else high
     probes = []
-    if low > 0:
-        probes.append(low)
-    index = 1
-    while step * index <= high:
-        if step * index > low:
-            probes.append(step * index)
-        index += 1
+    for lower, upper in zip(edges, edges[1:]):
+        start = max(lower, lower_limit)
+        stop = min(upper, upper_limit)
+        if stop <= start:
+            continue
+        span = stop - start
+        # Round up: the step must stay at or below the target spacing, or
+        # a tone can end up between two probes and its band stays dark.
+        count = int(math.ceil(span / max(spacing, 1.0)))
+        count = max(1, min(count, max(per_band, 1)))
+        step = span / count
+        for index in range(count):
+            probes.append(start + (index + 0.5) * step)
     return probes
 
 
@@ -172,47 +229,70 @@ def spectrum_levels(samples, rate=AUDIO_SAMPLE_RATE, bands=SPECTRUM_BANDS,
                     low=SPECTRUM_LOW_HZ, high=SPECTRUM_HIGH_HZ,
                     floor_db=SPECTRUM_FLOOR_DB,
                     ceiling_db=SPECTRUM_CEILING_DB,
-                    decimation=SPECTRUM_DECIMATION):
+                    decimation=SPECTRUM_DECIMATION,
+                    split_hz=SPECTRUM_SPLIT_HZ):
     """Per-band energy of one chunk, each mapped to 0..1.
 
     Silence returns all zeros. Band 0 is the lowest frequency, so the
     caller can lay the result across the strip left to right.
+
+    Two resolutions are used on purpose. Bass needs the long window (a
+    40 Hz bin is what separates a kick from a bassline), but a long window
+    is also a very narrow filter: with probes 75 Hz apart a tone would
+    fall between two probes and its band stays dark. So everything above
+    ``split_hz`` is analysed on the short tail of the chunk with a dense
+    probe grid, where the ear cares about presence rather than pitch.
     """
     if not samples or bands <= 0:
         return [0.0] * max(bands, 0)
 
-    block = _decimate(samples, decimation)
-    if not block:
-        return [0.0] * bands
     effective_rate = rate / float(max(decimation, 1))
-
-    window = _hann(len(block))
-    windowed = [sample * weight for sample, weight in zip(block, window)]
-    # Hann halves the coherent gain; compensate so a full-scale sine is
-    # close to full scale again.
-    normaliser = 2.0 / (len(block) * 0.5 * 32768.0)
-
     ceiling = min(high, effective_rate / 2.0)
     edges = spectrum_edges(bands, low, ceiling)
-    levels = [0.0] * bands
     if not edges:
-        return levels
+        return [0.0] * bands
 
+    levels = [0.0] * bands
     span = max(ceiling_db - floor_db, 1.0)
-    band = 0
-    for frequency in spectrum_probes(low, ceiling):
-        while band < bands - 1 and frequency >= edges[band + 1]:
-            band += 1
-        power = _goertzel_power(windowed, frequency, effective_rate)
-        if power <= 0:
+    split = min(max(split_hz, low), ceiling)
+    short_length = int(round(rate * SPECTRUM_SHORT_WINDOW_SECONDS))
+    windows = (
+        (samples, low, split, SPECTRUM_LOW_PROBE_SPACING_HZ),
+        (samples[-short_length:] if short_length else samples,
+         split, ceiling, SPECTRUM_HIGH_PROBE_SPACING_HZ),
+    )
+    for chunk, probe_low, probe_high, spacing in windows:
+        if probe_high <= probe_low:
             continue
-        amplitude = normaliser * math.sqrt(power)
-        if amplitude <= 0:
+        block = _decimate(chunk, decimation)
+        if not block:
             continue
-        decibels = 20.0 * math.log10(amplitude)
-        level = _clamp((decibels - floor_db) / span, 0.0, 1.0)
-        if level > levels[band]:
-            levels[band] = level
+        # Remove the mean first: a low-frequency probe behaves almost like
+        # an integrator, so any offset in the window shows up as a phantom
+        # bass hit on a band that has no energy at all.
+        mean = sum(block) / len(block)
+        window = _hann(len(block))
+        windowed = [(sample - mean) * weight
+                    for sample, weight in zip(block, window)]
+        # Hann halves the coherent gain; compensate so a full-scale sine
+        # is close to full scale again.
+        normaliser = 2.0 / (len(block) * 0.5 * 32768.0)
+
+        band = 0
+        for frequency in spectrum_probes(bands, probe_low, probe_high,
+                                         spacing=spacing):
+            while band < bands - 1 and frequency >= edges[band + 1]:
+                band += 1
+            power = _goertzel_power(windowed, frequency, effective_rate)
+            if power <= 0:
+                continue
+            amplitude = normaliser * math.sqrt(power)
+            if amplitude <= 0:
+                continue
+            decibels = 20.0 * math.log10(amplitude)
+            level = _clamp((decibels - floor_db) / span, 0.0, 1.0)
+            if level > levels[band]:
+                levels[band] = level
     return levels
 
 
@@ -244,16 +324,27 @@ class SpectrumAnalyser(object):
     """
 
     def __init__(self, bands=SPECTRUM_BANDS, agc="normal",
-                 attack=0.7, release=0.25):
+                 attack=0.7, release=0.25, window_samples=None):
         self.bands = bands
         self.agc = agc if agc in AGC_DECAY else "off"
         self.attack = _clamp(attack, 0.05, 1.0)
         self.release = _clamp(release, 0.05, 1.0)
         self.peaks = [0.0] * bands
         self.smoothed = [0.0] * bands
+        # Pre-AGC levels of the last chunk. Beat detection needs these:
+        # AGC exists to flatten the bands, which is the opposite of what
+        # an onset detector wants.
+        self.raw = [0.0] * bands
+        self.window = window_samples or int(
+            AUDIO_SAMPLE_RATE * SPECTRUM_WINDOW_SECONDS)
+        self._history = []
 
     def update(self, samples):
-        raw = spectrum_levels(samples, bands=self.bands)
+        self._history.extend(samples)
+        if len(self._history) > self.window:
+            del self._history[:len(self._history) - self.window]
+        raw = spectrum_levels(self._history, bands=self.bands)
+        self.raw = raw
         decay = AGC_DECAY.get(self.agc, 0.0)
         levels = []
         for index, value in enumerate(raw):
@@ -273,6 +364,8 @@ class SpectrumAnalyser(object):
     def reset(self):
         self.peaks = [0.0] * self.bands
         self.smoothed = [0.0] * self.bands
+        self.raw = [0.0] * self.bands
+        self._history = []
 
 
 class TemperatureMonitor(object):
@@ -476,7 +569,9 @@ class AudioMonitor(object):
     def __init__(self, overlays, retry_interval=AUDIO_RETRY_INTERVAL,
                  command=None, popen=None, runner=None, detect=None,
                  spectrum=False, agc="normal", attack=0.7, release=0.25,
-                 beat_flash=True, beat_sensitivity=1.35, clock=None):
+                 beat_flash=True, beat_sensitivity=1.35,
+                 floor_db=AUDIO_FLOOR_DB, ceiling_db=AUDIO_CEILING_DB,
+                 clock=None):
         self.overlays = overlays
         self.retry_interval = retry_interval
         self.command = command or _audio_command()
@@ -490,13 +585,17 @@ class AudioMonitor(object):
                          if spectrum else None)
         self.beat_flash = beat_flash
         self.beat_sensitivity = _clamp(beat_sensitivity, 1.05, 3.0)
+        self.floor_db = floor_db
+        self.ceiling_db = ceiling_db
         self._clock = clock or time.monotonic
-        self._energy = 0.0
+        self._flux = 0.0
+        self._previous = 0.0
         self._last_beat = 0.0
         self._stop = threading.Event()
         self._thread = None
         self.level = 0.0
         self.peak = 0.0
+        self.last_beat = 0.0
         self._reported_missing = False
         self._announced_user = None
         self.effective_user = None
@@ -615,38 +714,60 @@ class AudioMonitor(object):
 
     def _process(self, samples):
         """Turn one chunk into level/peak (and bands) for the overlay."""
-        immediate = level_from_samples(samples)
-        self.level = self.level * 0.3 + immediate * 0.7
+        immediate = level_from_samples(samples, self.floor_db,
+                                       self.ceiling_db)
+        if immediate > self.level:
+            self.level += (immediate - self.level) * LEVEL_ATTACK
+        else:
+            self.level += (immediate - self.level) * LEVEL_RELEASE
         if immediate > self.peak:
             self.peak = immediate
         else:
-            self.peak = max(0.0, self.peak - 0.03)
+            self.peak = max(0.0, self.peak - LEVEL_PEAK_FALL)
         bands = self.analyser.update(samples) if self.analyser else None
-        beat = self._detect_beat(self.level)
+        beat = self._detect_beat(self.level, bands)
+        self.last_beat = beat
         self.overlays.update_audio(self.level, self.peak, spectrum=bands,
                                    beat=beat)
 
-    def _detect_beat(self, level):
-        """Energy-based beat detector with a refractory period.
+    @staticmethod
+    def _bass(bands):
+        # Only the first bands: a bass note at 100-200 Hz must not dilute
+        # the kick, or the detector stops seeing the pulse.
+        if not bands:
+            return None
+        window = bands[:3] if len(bands) >= 3 else bands
+        return sum(window) / len(window)
 
-        Compares the current level against a slow moving average; a jump
-        well above it is a beat. The ratio also becomes the flash
-        strength, so a kick drum hits harder than a hi-hat.
+    def _detect_beat(self, level, bands=None):
+        """Onset detection on the bass bands.
+
+        What the ear hears as the pulse is a *rise* in bass energy, not a
+        level above average: a kick playing over a sustained bassline never
+        wins that comparison, which is why the strip used to flash at the
+        wrong moments. Falls back to the broadband level when the spectrum
+        is not being computed.
         """
-        if not self.beat_flash:
-            self._energy = self._energy * 0.92 + level * 0.08
-            return 0.0
+        bass = self._bass(bands)
+        driver = level if bass is None else bass
+        flux = driver - self._previous
+        self._previous = driver
+        if flux < 0.0:
+            flux = 0.0
+        self._flux = self._flux * BEAT_DECAY + flux * (1.0 - BEAT_DECAY)
 
+        if not self.beat_flash:
+            return 0.0
+        threshold = max(self._flux * self.beat_sensitivity, BEAT_FLOOR)
+        if flux <= threshold:
+            return 0.0
         now = self._clock()
-        self._energy = self._energy * 0.92 + level * 0.08
-        if self._energy <= 0.01:
-            return 0.0
-        if level <= self._energy * self.beat_sensitivity:
-            return 0.0
-        if now - self._last_beat < 0.22:
+        if now - self._last_beat < BEAT_REFRACTORY:
             return 0.0
         self._last_beat = now
-        return _clamp((level / self._energy - 1.0) * 0.8, 0.0, 1.0)
+        # Normalised so a soft hit is a dimmer flash than a hard one
+        # without ever saturating: 0.4 at the threshold, ~0.8 for a kick.
+        return _clamp(flux / (flux + 2.0 * self._flux), 0.0, 1.0)
 
 
 def _unpack_s16(data):
