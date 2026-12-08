@@ -48,7 +48,7 @@ class NullOverlays(object):
     """Stands in for the overlay manager: the probe only wants the analysis."""
 
     def update_audio(self, level, peak=0.0, now=None, spectrum=None,
-                     beat=0.0, bass=None):
+                     beat=0.0, bass=None, bass_level=None):
         pass
 
 
@@ -111,22 +111,56 @@ def demo_chunks():
         offset += CHUNK_SAMPLES
 
 
-def live_chunks(target=None):
+class Recorder(object):
+    """Writes the captured PCM to a WAV so it can be listened to.
+
+    Audible proof of what the analyser hears: if this recording is room
+    noise or silence instead of the music, every mode will react to the
+    same thing no matter what is playing.
+    """
+
+    def __init__(self, path):
+        import wave
+        self.path = path
+        self._wave = wave.open(path, "wb")
+        self._wave.setnchannels(1)
+        self._wave.setsampwidth(2)
+        self._wave.setframerate(system_state.AUDIO_SAMPLE_RATE)
+        self.frames = 0
+
+    def write(self, data):
+        self._wave.writeframes(data)
+        self.frames += len(data) // 2
+
+    def close(self):
+        self._wave.close()
+
+    @property
+    def seconds(self):
+        return self.frames / float(system_state.AUDIO_SAMPLE_RATE)
+
+
+def live_chunks(target=None, record=None):
     command = system_state._audio_command(target)
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     chunk_bytes = CHUNK_SAMPLES * 2
+    recorder = Recorder(record) if record else None
     try:
         while True:
             data = process.stdout.read(chunk_bytes)
             if not data:
                 return
+            if recorder is not None:
+                recorder.write(data)
             yield system_state._unpack_s16(data)
     finally:
         try:
             process.terminate()
         except OSError:
             pass
+        if recorder is not None:
+            recorder.close()
 
 
 def load_config(path):
@@ -200,6 +234,8 @@ def header(config, demo):
     lines = []
     lines.append("source: %s" % ("synthesised click track" if demo
                                  else "default sink (whatever is playing)"))
+    if not demo:
+        lines.append("capture: %s" % " ".join(system_state._audio_command()))
     lines.append("mode  : %s" % config.audio_mode)
     if config.audio_mode == "bass":
         lines.append("bass  : threshold %.2f | adapt %.1fs | release %.2fs"
@@ -266,7 +302,30 @@ class Summary(object):
             "bass gate mean %.2f max %.2f" % (
                 self.bass_sum / self.frames, self.bass_max),
         ]
-        return " | ".join(parts)
+        return " | ".join(parts) + "\n" + self.diagnosis(seconds, bands, active)
+
+    def diagnosis(self, seconds, bands, active):
+        """Say out loud what the numbers mean, when they mean trouble."""
+        notes = []
+        rate = self.beats / seconds if seconds else 0.0
+        ceiling = 1.0 / max(system_state.BEAT_REFRACTORY, 0.01)
+        contrast = (max(bands) - sum(bands) / len(bands)) if bands else 0.0
+        flat = len(active) > 13 and contrast < 0.2
+        if self.level_max < 0.05:
+            notes.append("the input is silent: check that the music reaches "
+                         "the default output (wpctl status)")
+        if flat:
+            notes.append("the spectrum is flat across every band: that is "
+                         "noise, a fan, or a microphone, not a song "
+                         "(beats %.1f/s at best %.1f/s)" % (rate, ceiling))
+        elif rate >= 0.8 * ceiling:
+            notes.append("every chunk is being called a beat (%.1f/s of "
+                         "%.1f/s): if this music has no drums, the capture "
+                         "is probably noise" % (rate, ceiling))
+        if not notes and self.bass_max < 0.02 and contrast < 0.35:
+            notes.append("no low-end transients at all: if this is dance "
+                         "music, the capture is not reaching the bass")
+        return ("  -> " + "\n  -> ".join(notes)) if notes else "  -> looks like real music"
 
 
 def main(argv=None):
@@ -282,6 +341,9 @@ def main(argv=None):
             "      judge the installed settings, forcing the bass mode\n"
             "  led_audio_probe.py --demo --mode spectrum --leds 34\n"
             "      preview a 34 LED strip without touching the hardware\n"
+            "  led_audio_probe.py --record /tmp/heard.wav\n"
+            "      live, and save what the analyser hears so you can listen\n"
+            "      to it (is it the music, or just the microphone?)\n"
             "\n"
             "The tool only reads audio; it never sends anything to the "
             "strip, so the running service keeps working.\n"
@@ -299,6 +361,9 @@ def main(argv=None):
                         help="strip length to draw (default 17)")
     parser.add_argument("--frames", type=int, default=0,
                         help="stop after N chunks (0 = run until Ctrl-C)")
+    parser.add_argument("--record", default=None, metavar="FILE",
+                        help="also write what the analyser hears to a WAV "
+                             "file, so you can listen to it")
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
@@ -311,7 +376,7 @@ def main(argv=None):
     monitor = build_monitor(config, clock=clock)
 
     print(header(config, args.demo))
-    chunks = demo_chunks() if args.demo else live_chunks()
+    chunks = demo_chunks() if args.demo else live_chunks(record=args.record)
     summary = Summary()
     try:
         for index, samples in enumerate(chunks):

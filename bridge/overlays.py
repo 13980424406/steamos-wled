@@ -757,6 +757,7 @@ class _Layer(object):
         self.peak = 0.0
         self.spectrum = []
         self.bass = 0.0
+        self.bass_level = 0.0
         self.beat = 0.0
         self.beat_at = None
         self.hue_phase = 0.0
@@ -1041,7 +1042,7 @@ class OverlayManager(object):
         return self._state_is_active(layer, now)
 
     def update_audio(self, level, peak=0.0, now=None, spectrum=None,
-                     beat=0.0, bass=None):
+                     beat=0.0, bass=None, bass_level=None):
         """Feed one audio level sample; returns True while active."""
         now = self.now(now)
         layer = self._states[STATE_AUDIO]
@@ -1056,10 +1057,15 @@ class OverlayManager(object):
         layer.peak = clamp(peak, 0.0, 1.0)
         if spectrum is not None:
             layer.spectrum = [clamp(band, 0.0, 1.0) for band in spectrum]
-            bass = _band_mean(layer.spectrum, 0, 4)
-            # Advance the hue palette: a slow drift plus bass energy, so
-            # a bright low end visibly rotates the colour.
-            layer.hue_phase = (layer.hue_phase + 0.003 + 0.05 * bass) % 1.0
+        if bass_level is not None:
+            layer.bass_level = clamp(bass_level, 0.0, 1.0)
+        # Advance the hue palette: a slow drift plus low-end energy, so a
+        # bright low end visibly rotates the colour. The time-domain level
+        # is used rather than the spectrum because the dB-mapped bands sit
+        # near 1.0 for any loud mix, which made the hue spin at the same
+        # rate whatever was playing.
+        layer.hue_phase = (
+            layer.hue_phase + 0.003 + 0.05 * layer.bass_level) % 1.0
         if beat and beat > 0:
             layer.beat = clamp(beat, 0.0, 1.0)
             layer.beat_at = now

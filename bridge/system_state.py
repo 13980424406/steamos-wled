@@ -65,10 +65,12 @@ LEVEL_ATTACK = 0.85
 LEVEL_RELEASE = 0.28
 LEVEL_PEAK_FALL = 0.02
 
-# Beat detection looks for a *rise* in bass energy (an onset). A level
-# compared against a moving average misses every kick sitting on top of a
-# sustained bassline, which is most electronic music.
-BEAT_FLOOR = 0.04
+# Beat detection looks for a *rise* in the low end (an onset), measured on
+# the linear time-domain level: the dB-mapped spectrum saturates on any
+# loud mix, and then its chunk-to-chunk "flux" is jitter, which makes the
+# detector fire at its maximum rate for every song.
+BEAT_RELATIVE_FLOOR = 0.05
+BEAT_MIN_FLUX = 0.004
 BEAT_REFRACTORY = 0.18
 BEAT_DECAY = 0.90
 
@@ -80,7 +82,6 @@ BEAT_DECAY = 0.90
 # cannot hold the strip at full brightness: it climbs one full-scale unit
 # per ``audio_bass_adapt`` seconds and falls BASS_BASELINE_FALL times
 # faster. BASS_SILENCE_FLOOR keeps hiss and rumble from lighting anything.
-BASS_MODE_BANDS = 3
 BASS_BASELINE_FALL = 0.25
 BASS_SILENCE_FLOOR = 0.25
 BASS_CUTOFF_HZ = 120.0
@@ -622,12 +623,14 @@ class AudioMonitor(object):
         self.bass = 0.0
         self._bass_baseline = None
         self._bass_state = 0.0
+        self._bass_state2 = 0.0
         self._bass_alpha = 1.0 - math.exp(
             -2.0 * math.pi * BASS_CUTOFF_HZ / AUDIO_SAMPLE_RATE)
         self._buffer = bytearray()
         self._clock = clock or time.monotonic
         self._flux = 0.0
-        self._previous = 0.0
+        self._bass_previous = 0.0
+        self._bass_slow = 0.0
         self._last_beat = 0.0
         self._stop = threading.Event()
         self._thread = None
@@ -731,6 +734,7 @@ class AudioMonitor(object):
                 self.bass = 0.0
                 self._bass_baseline = None
                 self._bass_state = 0.0
+                self._bass_state2 = 0.0
                 self._buffer.clear()
             if not self._stop.is_set():
                 self._stop.wait(self.retry_interval)
@@ -805,30 +809,40 @@ class AudioMonitor(object):
             self.peak = max(0.0, self.peak - LEVEL_PEAK_FALL)
         analyser = self.analyser
         bands = analyser.update(samples) if analyser is not None else None
-        beat = self._detect_beat(self.level, bands)
+        bass_level = self._bass_level(samples)
+        clarity = self._clarity(bands)
+        beat = self._detect_beat(bass_level, clarity)
         self.last_beat = beat
-        self._bass_gate(self._bass_level(samples), bands)
+        self._bass_gate(bass_level, clarity)
         self.overlays.update_audio(self.level, self.peak, spectrum=bands,
-                                   beat=beat, bass=self.bass)
+                                   beat=beat, bass=self.bass,
+                                   bass_level=bass_level)
 
     def _bass_level(self, samples):
-        """Low-end energy of one chunk, 0..1, measured in the time domain.
+        """Low-end energy of one chunk, measured in the time domain.
 
-        Linear rather than dB on purpose: a dB curve saturates as soon as
-        the bass is loud, and a saturated bass leaves no room for a kick
-        to open the gate on top of a sustained drone.
+        Two cascaded one-pole low passes: a single pole rolls off at only
+        6 dB/octave, so pad and vocal energy leaked into the "low end" and
+        made slow music look like it had a pulse.
+
+        Deliberately linear and **not clamped**: the loudness of the low
+        end is what opens the bass gate, but the *change* from chunk to
+        chunk drives beat detection, and clamping at 1.0 would throw away
+        exactly the peak a kick lives on.
         """
         alpha = self._bass_alpha
-        state = self._bass_state
+        first = self._bass_state
+        second = self._bass_state2
         total = 0.0
         for sample in samples:
-            state += (sample - state) * alpha
-            total += state * state
-        self._bass_state = state
+            first += (sample - first) * alpha
+            second += (first - second) * alpha
+            total += second * second
+        self._bass_state = first
+        self._bass_state2 = second
         if not samples:
             return 0.0
-        rms = (total / len(samples)) ** 0.5
-        return min(1.0, rms / 32768.0 * BASS_GAIN)
+        return (total / len(samples)) ** 0.5 / 32768.0 * BASS_GAIN
 
     @staticmethod
     def _clarity(bands):
@@ -846,7 +860,7 @@ class AudioMonitor(object):
         span = BASS_CLARITY_HIGH - BASS_CLARITY_LOW
         return _clamp((contrast - BASS_CLARITY_LOW) / span, 0.0, 1.0)
 
-    def _bass_gate(self, level, bands=None):
+    def _bass_gate(self, level, clarity=1.0):
         """Whole-strip brightness for the ``bass`` mode.
 
         Loud low end lights every LED, quiet low end blacks the strip out.
@@ -857,7 +871,7 @@ class AudioMonitor(object):
         slamming it back on. A flat spectrum (white noise, rain, a fan) is
         rejected outright, however loud it is.
         """
-        clarity = self._clarity(bands)
+        level = _clamp(level, 0.0, 1.0)
         if clarity <= 0.0:
             self._bass_baseline = None
             self.bass = 0.0
@@ -937,36 +951,29 @@ class AudioMonitor(object):
                 self.analyser.release = _clamp(release, 0.05, 1.0)
         self.spectrum = True
 
-    @staticmethod
-    def _bass(bands):
-        # Only the first bands: a bass note at 100-200 Hz must not dilute
-        # the kick, or the detector stops seeing the pulse.
-        if not bands:
-            return None
-        window = bands[:3] if len(bands) >= 3 else bands
-        return sum(window) / len(window)
+    def _detect_beat(self, bass_level, clarity=1.0):
+        """Onset detection on the low end, in the time domain.
 
-    def _detect_beat(self, level, bands=None):
-        """Onset detection on the bass bands.
-
-        What the ear hears as the pulse is a *rise* in bass energy, not a
-        level above average: a kick playing over a sustained bassline never
-        wins that comparison, which is why the strip used to flash at the
-        wrong moments. Falls back to the broadband level when the spectrum
-        is not being computed.
+        The driver is the linear, unclamped low-band level: the dB-mapped
+        spectrum saturates on any loud mix, so its chunk-to-chunk "flux"
+        is mostly jitter and the detector ends up firing at its maximum
+        rate no matter what is playing. A flat spectrum (noise, a fan, a
+        microphone) is refused, because its fluctuations are not beats.
         """
-        bass = self._bass(bands)
-        driver = level if bass is None else bass
-        flux = driver - self._previous
-        self._previous = driver
+        previous = self._bass_previous
+        self._bass_previous = bass_level
+        flux = bass_level - previous
         if flux < 0.0:
             flux = 0.0
+        self._bass_slow = self._bass_slow * 0.98 + bass_level * 0.02
         self._flux = self._flux * BEAT_DECAY + flux * (1.0 - BEAT_DECAY)
 
-        if not self.beat_flash:
+        if not self.beat_flash or clarity <= 0.2:
             return 0.0
-        threshold = max(self._flux * self.beat_sensitivity, BEAT_FLOOR)
-        if flux <= threshold:
+        threshold = max(self._flux * self.beat_sensitivity,
+                        BEAT_RELATIVE_FLOOR * self._bass_slow,
+                        BEAT_MIN_FLUX)
+        if flux <= threshold or flux <= 0.0:
             return 0.0
         now = self._clock()
         if now - self._last_beat < BEAT_REFRACTORY:

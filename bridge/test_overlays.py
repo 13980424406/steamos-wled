@@ -527,6 +527,22 @@ class TestSpectrumRendering(unittest.TestCase):
         config = OverlayConfig.from_mapping({"audio_palette": "sideways"})
         self.assertEqual(config.audio_palette, "spectrum")
 
+    def test_hue_follows_the_time_domain_bass_level(self):
+        """The hue must track the kick, not the (saturated) band values."""
+        config = OverlayConfig()
+        config.audio_enabled = True
+        config.audio_palette = "hue"
+        manager = OverlayManager(8, config, clock=lambda: 0.0)
+        spectrum = [0.9] * 16
+        manager.update_audio(0.5, 0.5, now=0.0, spectrum=spectrum,
+                             bass_level=0.0)
+        slow = manager._states[STATE_AUDIO].hue_phase
+        manager.update_audio(0.5, 0.5, now=0.0, spectrum=spectrum,
+                             bass_level=1.0)
+        fast = manager._states[STATE_AUDIO].hue_phase - slow
+        self.assertAlmostEqual(slow, 0.003)
+        self.assertGreater(fast, 0.04)
+
     def test_bass_mode_lights_every_led_or_none(self):
         config = OverlayConfig()
         self.assertEqual(render_bass(4, config, 0.0), [(0, 0, 0)] * 4)

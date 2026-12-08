@@ -127,16 +127,18 @@ class FakeOverlays(object):
         self.audio = []
         self.beats = []
         self.bass = []
+        self.bass_levels = []
         self.config = overlays.OverlayConfig()
 
     def update_temperature(self, celsius, now=None):
         self.temperatures.append(celsius)
 
     def update_audio(self, level, peak=0.0, now=None, spectrum=None,
-                     beat=0.0, bass=None):
+                     beat=0.0, bass=None, bass_level=None):
         self.audio.append((level, peak, spectrum))
         self.beats.append(beat)
         self.bass.append(bass)
+        self.bass_levels.append(bass_level)
 
 
 class TestMonitors(unittest.TestCase):
@@ -525,6 +527,68 @@ class TestBeatDetection(unittest.TestCase):
                 chunk.append(int(max(-1.0, min(1.0, pink[0] * 2.5)) * 32767))
             monitor._process(chunk)
         self.assertLess(max(monitor.overlays.bass), 0.2)
+
+    def test_a_dense_loud_mix_still_beats_at_the_music_rate(self):
+        """A saturated, always-busy mix must not turn into machine-gun beats.
+
+        This is the case the dB-mapped bands could not handle: their flux
+        becomes jitter, so the detector fired at its refractory ceiling for
+        every song.
+        """
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None)
+        clock = [0.0]
+        monitor._clock = lambda: clock[0]
+        for index in range(300):
+            clock[0] = index * 0.02
+            start = index * 960
+            monitor._process(self.loud_mix(start))
+        times = [index * 0.02 for index, beat
+                 in enumerate(monitor.overlays.beats) if beat > 0.0]
+        rate = len(times) / (300 * 0.02)
+        self.assertGreater(rate, 1.0)
+        self.assertLess(rate, 3.0)
+        gaps = [later - earlier for earlier, later in zip(times, times[1:])]
+        self.assertLess(max(gaps), 1.2)
+
+    def test_slow_pads_do_not_produce_beats(self):
+        """No drums, no beats: a slow swell is not a rhythm."""
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None)
+        clock = [0.0]
+        monitor._clock = lambda: clock[0]
+        for index in range(300):
+            clock[0] = index * 0.02
+            start = index * 960
+            monitor._process(self.pad_track(start))
+        self.assertEqual(sum(1 for beat in monitor.overlays.beats if beat > 0),
+                         0)
+
+    def loud_mix(self, start):
+        import math
+        samples = []
+        for index in range(960):
+            moment = (start + index) / self.RATE
+            value = 0.40 * math.sin(2 * math.pi * 50 * moment)
+            value += 0.25 * math.sin(2 * math.pi * 100 * moment)
+            value += 0.15 * math.sin(2 * math.pi * 440 * moment)
+            kick = moment % 0.469
+            if kick < 0.14:
+                value += 0.55 * math.exp(-kick / 0.05) * math.sin(
+                    2 * math.pi * 58 * moment)
+            samples.append(int(max(-1.0, min(1.0, value)) * 32767))
+        return samples
+
+    def pad_track(self, start):
+        import math
+        samples = []
+        for index in range(960):
+            moment = (start + index) / self.RATE
+            swell = 0.5 + 0.5 * math.sin(2 * math.pi * moment / 6.0)
+            value = 0.10 * swell * math.sin(2 * math.pi * 220 * moment)
+            value += 0.08 * swell * math.sin(2 * math.pi * 330 * moment)
+            samples.append(int(value * 0.35 * 32767))
+        return samples
 
     def test_a_kick_pattern_still_opens_the_bass_gate(self):
         monitor = AudioMonitor(FakeOverlays(), spectrum=True,

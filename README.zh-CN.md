@@ -369,7 +369,7 @@ audio_bass_release = 0.12
 | `spectrum_agc`（`off`/`normal`/`vivid`/`lazy`） | 自动增益：每个频段除以自身缓慢衰减的峰值，轻音乐也能铺满 |
 | `spectrum_attack`、`spectrum_release` | 上升快、下落慢（0.05–1，越大越灵敏） |
 | `audio_palette`（`spectrum`/`hue`/`ratio`） | 配色：按频率固定渐变、低频驱动色相旋转（最"活"）、低/中/高混色 |
-| `beat_flash`、`beat_sensitivity` | 检测到低频起始时整条短促提亮（节拍闪） |
+| `beat_flash`、`beat_sensitivity` | 检测到低频起始时整条短促提亮（在时域低通信号上判断，不受 dB 饱和影响） |
 | `audio_level_floor`、`audio_level_ceiling` | VU 表的 dBFS 窗口（默认 −46…−6） |
 
 `beat_flash` 对所有音频模式生效，不只是 `spectrum`。

@@ -130,5 +130,63 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(probe.Summary().report(), "no audio received")
 
 
+class RecorderTests(unittest.TestCase):
+    def test_writes_a_playable_wav(self):
+        import tempfile
+        import wave
+        path = tempfile.mktemp(suffix=".wav")
+        recorder = probe.Recorder(path)
+        recorder.write(b"\x00\x00" * probe.CHUNK_SAMPLES)
+        recorder.write(b"\x00\x00" * probe.CHUNK_SAMPLES)
+        recorder.close()
+        with wave.open(path, "rb") as handle:
+            self.assertEqual(handle.getnchannels(), 1)
+            self.assertEqual(handle.getsampwidth(), 2)
+            self.assertEqual(handle.getframerate(),
+                             system_state.AUDIO_SAMPLE_RATE)
+            self.assertEqual(handle.getnframes(), probe.CHUNK_SAMPLES * 2)
+
+    def test_wav_path_is_removed_after_the_test(self):
+        import os
+        import tempfile
+        path = tempfile.mktemp(suffix=".wav")
+        recorder = probe.Recorder(path)
+        recorder.write(b"\x01\x00" * 10)
+        recorder.close()
+        self.assertGreater(os.path.getsize(path), 44)
+        os.unlink(path)
+
+
+class DiagnosisTests(unittest.TestCase):
+    def _summary(self, sampler, frames=150):
+        config = probe.OverlayConfig()
+        clock = [0.0]
+        monitor = probe.build_monitor(config, clock=lambda: clock[0])
+        summary = probe.Summary()
+        for index in range(frames):
+            clock[0] = index * system_state.AUDIO_CHUNK_SECONDS
+            monitor._process(sampler(index))
+            summary.add(monitor)
+        return summary.report()
+
+    def test_flat_noise_is_called_out(self):
+        import random
+        rng = random.Random(1)
+        text = self._summary(
+            lambda index: [int(rng.uniform(-0.2, 0.2) * 32767)
+                           for _ in range(960)])
+        self.assertIn("flat across every band", text)
+
+    def test_silence_is_called_out(self):
+        text = self._summary(lambda index: [0] * 960)
+        self.assertIn("input is silent", text)
+
+    def test_demo_track_is_called_music(self):
+        text = self._summary(
+            lambda index: probe.demo_chunk(index * probe.CHUNK_SAMPLES),
+            frames=60)
+        self.assertIn("looks like real music", text)
+
+
 if __name__ == "__main__":
     unittest.main()

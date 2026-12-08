@@ -472,7 +472,7 @@ reactive usermod exposes:
 | `spectrum_agc` (`off`/`normal`/`vivid`/`lazy`) | Automatic gain control: each band is divided by its own slowly decaying peak, so quiet music still fills the strip |
 | `spectrum_attack`, `spectrum_release` | Rise fast, fall slow (0.05–1, higher = snappier) |
 | `audio_palette` (`spectrum`/`hue`/`ratio`) | Colors: fixed gradient by pitch, one hue rotating with the bass (the liveliest), or one color mixed from bass/mid/treble energy |
-| `beat_flash`, `beat_sensitivity` | Short global brightness pulse on detected bass onsets |
+| `beat_flash`, `beat_sensitivity` | Short global brightness pulse on detected bass onsets (measured on the low end in the time domain) |
 | `audio_level_floor`, `audio_level_ceiling` | dBFS window of the VU meter (defaults −46…−6) |
 
 `beat_flash` applies to every audio mode, not just `spectrum`.
