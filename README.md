@@ -395,13 +395,23 @@ N pixels (`0` = whole strip).
 
 `audio_overlay` captures the default PipeWire sink with `pw-record` and
 shows a VU meter (`gradient`, `solid`, or `pulse`; `ltr`, `rtl`, or
-`center`). There is no user setting for this: the bridge **detects** the
-desktop session owner itself, from the live PipeWire/PulseAudio socket in
-`/run/user/<uid>` (disambiguated by logind's active graphical session),
+`center`). It is completely independent of Steam: anything that reaches
+the default output — music, a browser, a video player, Steam's own UI
+sounds — drives the meter, and it works with Steam closed. Nothing about
+it depends on the SteamOS identity shim.
+
+There is no user setting for the capture account: the bridge **detects**
+the desktop session owner itself, from the live PipeWire/PulseAudio socket
+in `/run/user/<uid>` (disambiguated by logind's active graphical session),
 and re-detects it on every 5-second retry so a late login or a user
 switch is picked up without restarting the service. The sink is resolved
 with `wpctl` to a node id, falling back to `@DEFAULT_AUDIO_SINK@` when
 `wpctl` is unavailable.
+
+Because the capture is a monitor of the default sink, audio routed to a
+different output (for example a game on HDMI while the default sink is a
+headset) is not seen. When the music stops, the strip returns to Steam's
+newest frame, or blanks itself if Steam never published one.
 
 Both layers are disabled by default: they hide Steam's own effects while
 active. All settings live in `/etc/steamos-wled.conf` and are also

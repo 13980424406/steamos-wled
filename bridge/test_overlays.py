@@ -506,5 +506,60 @@ class TestRoutedSenderIntegration(unittest.TestCase):
         self.assertEqual(self.fanout.frames[-1], [(0, 0, 200)] * 4)
 
 
+class TestOverlayTicker(unittest.TestCase):
+    """The ticker is what keeps overlays alive without Steam frames."""
+
+    def setUp(self):
+        from steamos_wled_bridge import OverlayTicker
+        self.Ticker = OverlayTicker
+        self.now = [0.0]
+        self.config = OverlayConfig()
+        self.manager = OverlayManager(
+            8, self.config, clock=lambda: self.now[0])
+        self.sent = []
+
+        class Sender(object):
+            output_leds = 8
+
+            def send_output(inner, pixels):
+                self.sent.append(list(pixels))
+
+        self.sender = Sender()
+        self.ticker = self.Ticker(self.sender, self.manager)
+
+    def test_audio_alone_drives_the_strip_without_steam(self):
+        self.config.audio_enabled = True
+        self.manager.update_audio(0.6, 0.7, now=0.0)
+        self.ticker._tick()
+        self.assertTrue(self.sent, "no frame sent without a Steam base")
+        self.assertTrue(any(max(pixel) > 0 for pixel in self.sent[-1]))
+
+    def test_strip_is_blanked_when_audio_stops_without_steam(self):
+        self.config.audio_enabled = True
+        self.manager.update_audio(0.6, 0.7, now=0.0)
+        self.ticker._tick()
+        self.assertTrue(any(max(pixel) > 0 for pixel in self.sent[-1]))
+
+        # Silence, then past the release hold.
+        self.manager.update_audio(0.0, 0.0, now=0.1)
+        self.now[0] = 5.0
+        self.ticker._tick()
+        self.assertEqual(self.sent[-1], [(0, 0, 0)] * 8)
+
+    def test_steam_base_is_restored_instead_of_being_blanked(self):
+        self.config.audio_enabled = True
+        self.manager.set_base([(10, 20, 30)] * 8, now=0.0)
+        self.manager.update_audio(0.6, 0.7, now=0.0)
+        self.ticker._tick()
+        self.manager.update_audio(0.0, 0.0, now=0.1)
+        self.now[0] = 5.0
+        self.ticker._tick()
+        self.assertEqual(self.sent[-1], [(10, 20, 30)] * 8)
+
+    def test_idle_ticker_sends_nothing(self):
+        self.ticker._tick()
+        self.assertEqual(self.sent, [])
+
+
 if __name__ == "__main__":
     unittest.main()

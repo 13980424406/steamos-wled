@@ -327,14 +327,7 @@ class OverlayTicker:
         failures = 0
         while not self._stop.wait(self.interval):
             try:
-                governing = self.overlays.governing()
-                if governing == GOVERNING_STEAM and not self._was_overlay:
-                    failures = 0
-                    continue
-                self._was_overlay = governing != GOVERNING_STEAM
-                frame = self.overlays.compose()
-                if frame is not None:
-                    self.sender.send_output(frame)
+                self._tick()
                 failures = 0
             except Exception as exc:  # never take the bridge down
                 failures += 1
@@ -342,6 +335,22 @@ class OverlayTicker:
                 # journal at 30 Hz; report it once, then every ~5 s.
                 if failures in (1, 150) or failures % 300 == 0:
                     log.warning("Overlay tick failed (%d): %s", failures, exc)
+
+    def _tick(self):
+        governing = self.overlays.governing()
+        was_overlay = self._was_overlay
+        self._was_overlay = governing != GOVERNING_STEAM
+        if governing == GOVERNING_STEAM and not was_overlay:
+            return
+
+        frame = self.overlays.compose()
+        if frame is not None:
+            self.sender.send_output(frame)
+        elif was_overlay:
+            # Handing the strip back when Steam has never published a
+            # frame (Steam closed, or audio/VU used on its own): blank it
+            # instead of freezing the last overlay frame forever.
+            self.sender.send_output([(0, 0, 0)] * self.sender.output_leds)
 
 
 # ---------------------------------------------------------------------------

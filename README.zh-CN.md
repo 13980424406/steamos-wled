@@ -301,12 +301,20 @@ printf 'achievement' | socat - UNIX-SENDTO:/run/steamos-wled/events.sock
 `temp_indicator_leds` 可把指示限制在前 N 颗灯珠（`0` 表示整条）。
 
 `audio_overlay` 通过 `pw-record` 捕获默认 PipeWire 输出并显示 VU 表
-（`gradient`、`solid`、`pulse`；方向 `ltr`、`rtl`、`center`）。这项没有
-用户配置项：桥接程序会**自动识别**桌面会话所有者——依据
+（`gradient`、`solid`、`pulse`；方向 `ltr`、`rtl`、`center`）。它**完全
+不依赖 Steam**：只要声音到达默认输出——本地音乐、浏览器、视频播放器、
+Steam 自身界面音——都会驱动 VU 表，Steam 未运行也照样工作，也不经过
+SteamOS 身份伪装。
+
+这项没有用户配置项：桥接程序会**自动识别**桌面会话所有者——依据
 `/run/user/<uid>` 下的 PipeWire/PulseAudio 套接字，多个候选时用 logind
 的活动图形会话消歧——并在每 5 秒的重试中重新识别，因此稍后登录或切换
 用户都无需重启服务。sink 会先用 `wpctl` 解析成节点 id，`wpctl` 不可用时
 回退到 `@DEFAULT_AUDIO_SINK@`。
+
+由于捕获的是默认 sink 的监听信号，走其他输出的声音（例如默认输出是耳机
+而游戏走 HDMI）不会被采集到。音乐停止后，灯带会回到 Steam 的最新帧；若
+Steam 从未输出过帧，则熄灭。
 
 两者默认关闭，因为激活期间会遮住 Steam 自身效果。所有设置位于
 `/etc/steamos-wled.conf`，也可以在桌面管理器中修改。
