@@ -991,10 +991,9 @@ class AudioRuntime(object):
     def _options(self):
         config = self.overlays.config
         return dict(
-            # The bass bands drive beat detection and the spectrum renderer;
-            # the bass ("subwoofer") gate works on the time-domain signal
-            # and needs neither.
-            spectrum=(config.audio_mode == "spectrum"
+            # The bass bands drive beat detection, the spectrum renderer,
+            # and the "is this a drum or just noise" check of the bass mode.
+            spectrum=(config.audio_mode in ("spectrum", "bass")
                       or config.beat_flash),
             agc=config.spectrum_agc,
             attack=config.spectrum_attack,

@@ -9,6 +9,7 @@ without thermal hardware, a GPU, or a PipeWire session.
 """
 
 import os
+import random
 import tempfile
 import threading
 import time
@@ -446,11 +447,17 @@ class TestBeatDetection(unittest.TestCase):
         monitor._process(self.loud())
         self.assertEqual(monitor.overlays.beats[-1], 0.0)
 
-    def bass(self, amplitude, frequency=55.0):
+    def bass(self, amplitude, frequency=55.0, start=0):
+        """One 20 ms chunk of a tone; ``start`` keeps the phase continuous."""
         import math
+        offset = start * 960
         return [int(amplitude * math.sin(
-            2 * math.pi * frequency * index / self.RATE))
+            2 * math.pi * frequency * (offset + index) / self.RATE))
             for index in range(960)]
+
+    def stream(self, monitor, chunks, amplitude, frequency=55.0, start=0):
+        for index in range(chunks):
+            monitor._process(self.bass(amplitude, frequency, start + index))
 
     def test_bass_gate_is_dark_in_silence(self):
         monitor = AudioMonitor(FakeOverlays(), spectrum=True,
@@ -465,49 +472,67 @@ class TestBeatDetection(unittest.TestCase):
                                detect=lambda: None)
         for _ in range(5):              # the floor learns the quiet room
             monitor._process(self.quiet())
-        for _ in range(3):
-            monitor._process(self.bass(28000))
+        self.stream(monitor, 3, 28000, start=5)
         self.assertGreater(monitor.bass, 0.8)
 
     def test_high_frequency_does_not_light_the_bass_gate(self):
         monitor = AudioMonitor(FakeOverlays(), spectrum=True,
                                detect=lambda: None)
-        for _ in range(5):
-            monitor._process(self.bass(28000, frequency=4000.0))
+        self.stream(monitor, 5, 28000, frequency=4000.0)
         self.assertLess(monitor.bass, 0.2)
 
     def test_sustained_bass_fades_out_instead_of_staying_lit(self):
         """The whole point of the adaptive floor: no endless full brightness."""
         monitor = AudioMonitor(FakeOverlays(), spectrum=True,
                                detect=lambda: None, bass_adapt=2.0)
-        for _ in range(5):
-            monitor._process(self.quiet())
-        for _ in range(5):
-            monitor._process(self.bass(28000))
+        self.stream(monitor, 5, 28000)
         bright = monitor.bass
         # Five "seconds" of the same note, at 20 ms per chunk.
-        for _ in range(250):
-            monitor._process(self.bass(28000))
+        self.stream(monitor, 250, 28000, start=5)
         self.assertGreater(bright, 0.8)
         self.assertLess(monitor.bass, 0.2)
 
     def test_bass_gate_returns_after_the_drone_stops(self):
         monitor = AudioMonitor(FakeOverlays(), spectrum=True,
                                detect=lambda: None, bass_adapt=2.0)
-        for _ in range(250):
-            monitor._process(self.bass(28000))
+        self.stream(monitor, 250, 28000)
         self.assertLess(monitor.bass, 0.3)
         for _ in range(50):        # a short silent gap, then the next hit
             monitor._process(self.quiet())
-        monitor._process(self.bass(28000))
+        self.stream(monitor, 1, 28000, start=300)
         self.assertGreater(monitor.bass, 0.6)
 
     def test_adapt_zero_keeps_an_absolute_gate(self):
         monitor = AudioMonitor(FakeOverlays(), spectrum=True,
                                detect=lambda: None, bass_adapt=0.0)
-        for _ in range(250):
-            monitor._process(self.bass(28000))
+        self.stream(monitor, 250, 28000)
         self.assertGreater(monitor.bass, 0.8)
+
+    def test_noise_does_not_open_the_bass_gate(self):
+        """Rain, a fan, a white-noise app: broadband, so nothing may light.
+
+        These signals carry plenty of low-end energy, which is why a level
+        gate alone made them flash like a drum track.
+        """
+        rng = random.Random(3)
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None)
+        pink = [0.0]
+        for _ in range(150):
+            chunk = []
+            for _ in range(960):
+                pink[0] = 0.98 * pink[0] + 0.20 * rng.uniform(-1, 1)
+                chunk.append(int(max(-1.0, min(1.0, pink[0] * 2.5)) * 32767))
+            monitor._process(chunk)
+        self.assertLess(max(monitor.overlays.bass), 0.2)
+
+    def test_a_kick_pattern_still_opens_the_bass_gate(self):
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None)
+        for index in range(150):
+            monitor._process(self.kick_track(index * 960))
+        self.assertGreater(max(monitor.overlays.bass), 0.8)
+        self.assertLess(min(monitor.overlays.bass[20:]), 0.2)
 
     def kick_track(self, start):
         """One kick per 0.5 s over a sustained bassline."""

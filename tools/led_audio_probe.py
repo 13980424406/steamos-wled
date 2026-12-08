@@ -160,7 +160,7 @@ def build_monitor(config, clock=None):
     return system_state.AudioMonitor(
         NullOverlays(),
         detect=lambda: "probe",
-        spectrum=(config.audio_mode == "spectrum"
+        spectrum=(config.audio_mode in ("spectrum", "bass")
                   or config.beat_flash),
         agc=config.spectrum_agc,
         attack=config.spectrum_attack,

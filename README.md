@@ -406,7 +406,12 @@ shows one of four meters (`audio_mode`):
 
 `bass` watches only the low end (a 120 Hz one-pole low pass, measured in
 the time domain) and turns the strip into a single light: loud bass is
-full brightness, quiet bass is black. Its floor is **adaptive** — it
+full brightness, quiet bass is black. It also refuses anything that is
+not a drum: a kick concentrates its energy in one or two bands, while
+white noise, rain or a fan fills them all, so a flat spectrum keeps the
+gate shut however loud it is (measured band contrast: 0.06–0.18 for
+white/pink noise, 0.23–0.36 for brown noise, 0.46+ for music). Its floor
+is **adaptive** — it
 follows a slow envelope of the bass, so a drone or a bass-heavy chorus
 cannot leave the strip fully lit: the envelope climbs one full-scale unit
 every `audio_bass_adapt` seconds (default 5) and the strip fades to black

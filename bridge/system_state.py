@@ -85,6 +85,17 @@ BASS_BASELINE_FALL = 0.25
 BASS_SILENCE_FLOOR = 0.25
 BASS_CUTOFF_HZ = 120.0
 BASS_GAIN = 3.0
+# A kick is a narrow peak: most of the spectrum is empty. Noise (rain, fan,
+# "white noise" apps) fills every band, so the spectrum stays flat and the
+# gate must stay shut. Measured contrast (loudest band minus the band
+# average) is 0.06-0.18 for white/pink noise, 0.23-0.36 for brown noise and
+# 0.46+ for music, so the gate fades in across this window.
+BASS_CLARITY_LOW = 0.28
+BASS_CLARITY_HIGH = 0.42
+# When the gate starts from silence, the floor is seeded at half of what is
+# playing right now: the first hit still slams on, but a drone does not sit
+# at full brightness while the floor climbs to it.
+BASS_SEED_RATIO = 0.5
 
 
 def _read_int(path):
@@ -796,7 +807,7 @@ class AudioMonitor(object):
         bands = analyser.update(samples) if analyser is not None else None
         beat = self._detect_beat(self.level, bands)
         self.last_beat = beat
-        self._bass_gate(self._bass_level(samples))
+        self._bass_gate(self._bass_level(samples), bands)
         self.overlays.update_audio(self.level, self.peak, spectrum=bands,
                                    beat=beat, bass=self.bass)
 
@@ -819,7 +830,23 @@ class AudioMonitor(object):
         rms = (total / len(samples)) ** 0.5
         return min(1.0, rms / 32768.0 * BASS_GAIN)
 
-    def _bass_gate(self, level):
+    @staticmethod
+    def _clarity(bands):
+        """How much the spectrum looks like a drum instead of noise.
+
+        A kick concentrates its energy in one or two bands, leaving the
+        rest dark; rain, a fan or a "white noise" track fills them all.
+        Returns 0..1, 1 when the spectrum is as peaky as music.
+        """
+        if not bands:
+            return 1.0
+        loudest = max(bands)
+        average = sum(bands) / len(bands)
+        contrast = loudest - average
+        span = BASS_CLARITY_HIGH - BASS_CLARITY_LOW
+        return _clamp((contrast - BASS_CLARITY_LOW) / span, 0.0, 1.0)
+
+    def _bass_gate(self, level, bands=None):
         """Whole-strip brightness for the ``bass`` mode.
 
         Loud low end lights every LED, quiet low end blacks the strip out.
@@ -827,17 +854,24 @@ class AudioMonitor(object):
         cannot hold the strip at full brightness: the envelope climbs one
         full-scale unit every ``bass_adapt`` seconds, which means a drone
         fades the strip out in that time while the kicks on top of it keep
-        slamming it back on.
+        slamming it back on. A flat spectrum (white noise, rain, a fan) is
+        rejected outright, however loud it is.
         """
+        clarity = self._clarity(bands)
+        if clarity <= 0.0:
+            self._bass_baseline = None
+            self.bass = 0.0
+            return self.bass
         interval = AUDIO_CHUNK_SECONDS
         if self.bass_adapt > 0:
             rise = interval / self.bass_adapt
             fall = rise / BASS_BASELINE_FALL
             if self._bass_baseline is None:
-                # Start from what is playing right now: seeding with zero
-                # would leave the strip fully lit for the first seconds
-                # while the floor climbs to the level of the music.
-                self._bass_baseline = level
+                # Start below what is playing right now: seeding with the
+                # full level would never open the gate for the first hit,
+                # and seeding with zero would leave the strip fully lit
+                # while the floor climbs.
+                self._bass_baseline = level * BASS_SEED_RATIO
             elif level > self._bass_baseline:
                 self._bass_baseline = min(
                     level, self._bass_baseline + rise)
@@ -849,7 +883,7 @@ class AudioMonitor(object):
 
         floor = max(BASS_SILENCE_FLOOR, self._bass_baseline)
         span = max(self.bass_threshold, 0.05)
-        target = _clamp((level - floor) / span, 0.0, 1.0)
+        target = _clamp((level - floor) / span, 0.0, 1.0) * clarity
         if target > self.bass:
             self.bass = target
         else:
