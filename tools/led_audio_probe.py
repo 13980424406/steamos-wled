@@ -160,7 +160,7 @@ def build_monitor(config, clock=None):
     return system_state.AudioMonitor(
         NullOverlays(),
         detect=lambda: "probe",
-        spectrum=(config.audio_mode in ("spectrum", "bass")
+        spectrum=(config.audio_mode == "spectrum"
                   or config.beat_flash),
         agc=config.spectrum_agc,
         attack=config.spectrum_attack,
@@ -195,9 +195,45 @@ def describe(monitor, config, num_leds):
     return line
 
 
+def header(config, demo):
+    """One block that says what is being shown and where it comes from."""
+    lines = []
+    lines.append("source: %s" % ("synthesised click track" if demo
+                                 else "default sink (whatever is playing)"))
+    lines.append("mode  : %s" % config.audio_mode)
+    if config.audio_mode == "bass":
+        lines.append("bass  : threshold %.2f | adapt %.1fs | release %.2fs"
+                     % (config.audio_bass_threshold, config.audio_bass_adapt,
+                        config.audio_bass_release))
+    else:
+        lines.append("level : window %.0f..%.0f dB | agc %s | beat %s"
+                     % (config.audio_level_floor, config.audio_level_ceiling,
+                        config.spectrum_agc,
+                        "on" if config.beat_flash else "off"))
+    lines.append("")
+    lines.append("  time   level meter       16 bands         "
+                 "what the strip would show")
+    return "\n".join(lines)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Show the audio levels the LED overlay would render")
+        description="Show the audio levels the LED overlay would render",
+        epilog=(
+            "examples:\n"
+            "  led_audio_probe.py --demo\n"
+            "      built-in click track, works with no audio and no Steam\n"
+            "  led_audio_probe.py\n"
+            "      live: your default output, run it in Desktop Mode\n"
+            "  led_audio_probe.py --config /etc/steamos-wled.conf --mode bass\n"
+            "      judge the installed settings, forcing the bass mode\n"
+            "  led_audio_probe.py --demo --mode spectrum --leds 34\n"
+            "      preview a 34 LED strip without touching the hardware\n"
+            "\n"
+            "The tool only reads audio; it never sends anything to the "
+            "strip, so the running service keeps working.\n"
+            "Ctrl-C stops it.\n"),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--demo", action="store_true",
                         help="use a synthesised click track")
     parser.add_argument("--config", default=None,
@@ -221,11 +257,7 @@ def main(argv=None):
     clock = (lambda: tempo[0]) if args.demo else None
     monitor = build_monitor(config, clock=clock)
 
-    print("mode %s | agc %s | window %.0f..%.0f dB | beat %s"
-          % (config.audio_mode, config.spectrum_agc,
-             config.audio_level_floor, config.audio_level_ceiling,
-             "on" if config.beat_flash else "off"))
-    print("level                  bands            strip")
+    print(header(config, args.demo))
     chunks = demo_chunks() if args.demo else live_chunks()
     try:
         for index, samples in enumerate(chunks):

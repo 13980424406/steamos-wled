@@ -404,16 +404,47 @@ shows one of four meters (`audio_mode`):
 | `spectrum` | 16 log-spaced frequency bands laid across the strip, colored by pitch |
 | `bass` | Subwoofer look: the whole strip slams on with the low end and goes black between hits |
 
-`bass` watches only the first three bands (≈40–90 Hz) and turns the strip
-into a single light: loud bass is full brightness, quiet bass is black.
-Its threshold is **adaptive** — it follows a slow envelope of the bass, so
-a drone or a bass-heavy chorus cannot leave the strip fully lit: the
-envelope climbs one full-scale unit every `audio_bass_adapt` seconds
-(default 6) and the strip fades to black in that time, then slams back on
-at the next hit. `audio_bass_threshold` (default 0.35) is how far above
-that floor the bass must go for full brightness, and `audio_bass_release`
-(default 0.25 s) is the fade-out after each hit. Set `audio_bass_adapt =
-0` to disable the tracking if you really want absolute brightness.
+`bass` watches only the low end (a 120 Hz one-pole low pass, measured in
+the time domain) and turns the strip into a single light: loud bass is
+full brightness, quiet bass is black. Its floor is **adaptive** — it
+follows a slow envelope of the bass, so a drone or a bass-heavy chorus
+cannot leave the strip fully lit: the envelope climbs one full-scale unit
+every `audio_bass_adapt` seconds (default 5) and the strip fades to black
+in that time, then slams back on at the next hit. `audio_bass_threshold`
+(default 0.25) is how far above that floor the bass must go for full
+brightness, and `audio_bass_release` (default 0.12 s) is the fade-out
+after each hit. Set `audio_bass_adapt = 0` to disable the tracking if you
+really want absolute brightness.
+
+**Recipe: kick-synced full-strip flash (the DJ look).** Enable the audio
+layer, select `bass`, and pick the flash colour:
+
+```sh
+python3 tools/led_event.py config audio_overlay=true audio_mode=bass \
+    audio_solid_color=255,255,255
+python3 tools/led_event.py config audio_bass_threshold=0.25 \
+    audio_bass_adapt=5 audio_bass_release=0.12
+```
+
+The same values in `/etc/steamos-wled.conf`:
+
+```ini
+audio_overlay = true
+audio_mode = bass
+audio_solid_color = 255,255,255
+beat_flash = false          ; the gate itself is the pulse
+audio_bass_threshold = 0.25
+audio_bass_adapt = 5
+audio_bass_release = 0.12
+```
+
+With those values a 128 BPM four-on-the-floor track gives, every beat:
+1.0 → 0.8 → 0.6 → 0.4 → 0.2 → black, then full again. Harder strobe:
+`audio_bass_release = 0.08`, `audio_bass_threshold = 0.2`,
+`audio_bass_adapt = 4`. Softer: `0.2 / 0.35 / 8`. Keep
+`overlay_mode = preempt` (the default) so the layer actually owns the
+strip, and make sure the music reaches the **default** output — the
+capture is a monitor of that sink.
 
 It is completely independent of Steam: anything that reaches the default
 output — music, a browser, a video player, Steam's own UI sounds — drives

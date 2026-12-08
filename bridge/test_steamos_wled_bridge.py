@@ -530,13 +530,14 @@ class TestAudioRuntime(unittest.TestCase):
         self.assertFalse(self.manager.state_active("audio", now=0.1))
         self.assertEqual(self.manager.governing(now=0.1), "steam")
 
-    def test_bass_mode_needs_the_filter_bank_even_without_beats(self):
+    def test_bass_mode_does_not_need_the_filter_bank(self):
+        """The bass gate works on the time-domain signal, not the bands."""
         self.config.audio_mode = "bass"
         self.config.beat_flash = False
         runtime = AudioRuntime(self.manager)
         self.addCleanup(runtime.stop)
         options = FakeAudioMonitor.instances[-1].options
-        self.assertTrue(options["spectrum"])
+        self.assertFalse(options["spectrum"])
         self.assertAlmostEqual(options["bass_threshold"],
                                self.config.audio_bass_threshold)
         self.assertAlmostEqual(options["bass_adapt"],

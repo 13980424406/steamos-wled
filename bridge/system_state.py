@@ -72,14 +72,19 @@ BEAT_FLOOR = 0.04
 BEAT_REFRACTORY = 0.18
 BEAT_DECAY = 0.90
 
-# The "bass" mode lights the whole strip on a loud low end. Its floor
-# follows a slow envelope of the bass so a sustained note cannot hold the
-# strip at full brightness: the envelope rises at one full-scale unit per
-# ``audio_bass_adapt`` seconds and falls BASS_BASELINE_FALL times faster.
-# BASS_SILENCE_FLOOR keeps hiss and rumble from lighting anything at all.
+# The "bass" mode lights the whole strip on a loud low end. It measures the
+# low end in the time domain (one-pole low pass, linear RMS) instead of
+# from the dB-mapped spectrum because a dB curve saturates as soon as the
+# bass is loud, leaving no headroom for a kick to stand out over a drone.
+# The floor follows a slow envelope of that level so a sustained note
+# cannot hold the strip at full brightness: it climbs one full-scale unit
+# per ``audio_bass_adapt`` seconds and falls BASS_BASELINE_FALL times
+# faster. BASS_SILENCE_FLOOR keeps hiss and rumble from lighting anything.
 BASS_MODE_BANDS = 3
 BASS_BASELINE_FALL = 0.25
 BASS_SILENCE_FLOOR = 0.25
+BASS_CUTOFF_HZ = 120.0
+BASS_GAIN = 3.0
 
 
 def _read_int(path):
@@ -580,7 +585,7 @@ class AudioMonitor(object):
                  spectrum=False, agc="normal", attack=0.7, release=0.25,
                  beat_flash=True, beat_sensitivity=1.35,
                  floor_db=AUDIO_FLOOR_DB, ceiling_db=AUDIO_CEILING_DB,
-                 bass_threshold=0.35, bass_adapt=6.0, bass_release=0.25,
+                 bass_threshold=0.25, bass_adapt=5.0, bass_release=0.12,
                  clock=None):
         self.overlays = overlays
         self.retry_interval = retry_interval
@@ -604,7 +609,10 @@ class AudioMonitor(object):
         # older is dropped rather than replayed in a burst.
         self.max_backlog_chunks = 5
         self.bass = 0.0
-        self._bass_baseline = 0.0
+        self._bass_baseline = None
+        self._bass_state = 0.0
+        self._bass_alpha = 1.0 - math.exp(
+            -2.0 * math.pi * BASS_CUTOFF_HZ / AUDIO_SAMPLE_RATE)
         self._buffer = bytearray()
         self._clock = clock or time.monotonic
         self._flux = 0.0
@@ -709,6 +717,9 @@ class AudioMonitor(object):
                     pass
                 self.level = 0.0
                 self.peak = 0.0
+                self.bass = 0.0
+                self._bass_baseline = None
+                self._bass_state = 0.0
                 self._buffer.clear()
             if not self._stop.is_set():
                 self._stop.wait(self.retry_interval)
@@ -785,38 +796,60 @@ class AudioMonitor(object):
         bands = analyser.update(samples) if analyser is not None else None
         beat = self._detect_beat(self.level, bands)
         self.last_beat = beat
-        self._bass_gate(bands)
+        self._bass_gate(self._bass_level(samples))
         self.overlays.update_audio(self.level, self.peak, spectrum=bands,
                                    beat=beat, bass=self.bass)
 
-    def _bass_gate(self, bands):
+    def _bass_level(self, samples):
+        """Low-end energy of one chunk, 0..1, measured in the time domain.
+
+        Linear rather than dB on purpose: a dB curve saturates as soon as
+        the bass is loud, and a saturated bass leaves no room for a kick
+        to open the gate on top of a sustained drone.
+        """
+        alpha = self._bass_alpha
+        state = self._bass_state
+        total = 0.0
+        for sample in samples:
+            state += (sample - state) * alpha
+            total += state * state
+        self._bass_state = state
+        if not samples:
+            return 0.0
+        rms = (total / len(samples)) ** 0.5
+        return min(1.0, rms / 32768.0 * BASS_GAIN)
+
+    def _bass_gate(self, level):
         """Whole-strip brightness for the ``bass`` mode.
 
         Loud low end lights every LED, quiet low end blacks the strip out.
         The floor follows a slow envelope of the bass, so a sustained note
         cannot hold the strip at full brightness: the envelope climbs one
         full-scale unit every ``bass_adapt`` seconds, which means a drone
-        fades the strip out completely in that time.
+        fades the strip out in that time while the kicks on top of it keep
+        slamming it back on.
         """
-        bass = self._bass(bands)
-        if bass is None:
-            return self.bass
         interval = AUDIO_CHUNK_SECONDS
         if self.bass_adapt > 0:
             rise = interval / self.bass_adapt
             fall = rise / BASS_BASELINE_FALL
-            if bass > self._bass_baseline:
+            if self._bass_baseline is None:
+                # Start from what is playing right now: seeding with zero
+                # would leave the strip fully lit for the first seconds
+                # while the floor climbs to the level of the music.
+                self._bass_baseline = level
+            elif level > self._bass_baseline:
                 self._bass_baseline = min(
-                    bass, self._bass_baseline + rise)
+                    level, self._bass_baseline + rise)
             else:
                 self._bass_baseline = max(
-                    bass, self._bass_baseline - fall)
+                    level, self._bass_baseline - fall)
         else:
             self._bass_baseline = 0.0
 
         floor = max(BASS_SILENCE_FLOOR, self._bass_baseline)
         span = max(self.bass_threshold, 0.05)
-        target = _clamp((bass - floor) / span, 0.0, 1.0)
+        target = _clamp((level - floor) / span, 0.0, 1.0)
         if target > self.bass:
             self.bass = target
         else:

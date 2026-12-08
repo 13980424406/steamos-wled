@@ -311,13 +311,42 @@ printf 'achievement' | socat - UNIX-SENDTO:/run/steamos-wled/events.sock
 | `spectrum` | 16 个对数频段铺满灯带，颜色对应音高 |
 | `bass` | 低音炮效果：低频一响整条全亮，两拍之间全灭 |
 
-`bass` 只看前三个频段（约 40–90 Hz），把整条灯带当成一盏灯：低频强就
-全亮、低频弱就全灭。它的阈值是**自适应**的——跟随低频的缓慢包络，因此
-持续的低音或整段重低音段落不会把灯带长期钉在全亮：包络每
-`audio_bass_adapt` 秒（默认 6）上升一个满量程，灯带就在这段时间内衰减到
-全灭，下一次鼓点再猛地亮起。`audio_bass_threshold`（默认 0.35）是"比包络
-高多少算全亮"，`audio_bass_release`（默认 0.25 秒）是每一下之后的余晖。
+`bass` 只看低频（120 Hz 一阶低通，直接在时域测电平），把整条灯带当成一盏
+灯：低频强就全亮、低频弱就全灭。它的地板是**自适应**的——跟随低频的缓慢
+包络，因此持续的低音或整段重低音段落不会把灯带长期钉在全亮：包络每
+`audio_bass_adapt` 秒（默认 5）上升一个满量程，灯带就在这段时间内衰减到
+全灭，下一次鼓点再猛地亮起。`audio_bass_threshold`（默认 0.25）是"比地板
+高多少算全亮"，`audio_bass_release`（默认 0.12 秒）是每一下之后的余晖。
 把 `audio_bass_adapt` 设为 0 可关闭自适应，改回绝对亮度。
+
+**配方：鼓点驱动的整条全亮（DJ 效果）**——打开音频层、选 `bass`、定好闪光
+颜色：
+
+```sh
+python3 tools/led_event.py config audio_overlay=true audio_mode=bass \
+    audio_solid_color=255,255,255
+python3 tools/led_event.py config audio_bass_threshold=0.25 \
+    audio_bass_adapt=5 audio_bass_release=0.12
+```
+
+对应 `/etc/steamos-wled.conf`：
+
+```ini
+audio_overlay = true
+audio_mode = bass
+audio_solid_color = 255,255,255
+beat_flash = false          ; 门控本身就是脉冲
+audio_bass_threshold = 0.25
+audio_bass_adapt = 5
+audio_bass_release = 0.12
+```
+
+按这组值，128 BPM 四踩的曲子每一拍都会走一遍
+1.0 → 0.8 → 0.6 → 0.4 → 0.2 → 全灭，然后下一拍再猛亮。想要更硬的频闪：
+`audio_bass_release = 0.08`、`audio_bass_threshold = 0.2`、
+`audio_bass_adapt = 4`；想柔和一点：`0.2 / 0.35 / 8`。请保持
+`overlay_mode = preempt`（默认），并确认音乐走的是**默认输出**——捕获的
+就是该 sink 的监听信号。
 
 它**完全不依赖 Steam**：只要声音到达默认输出——本地音乐、浏览器、视频
 播放器、Steam 自身界面音——都会驱动 VU 表，Steam 未运行也照样工作，也不

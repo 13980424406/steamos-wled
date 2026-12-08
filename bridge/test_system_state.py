@@ -463,6 +463,8 @@ class TestBeatDetection(unittest.TestCase):
     def test_bass_gate_lights_up_on_a_loud_low_end(self):
         monitor = AudioMonitor(FakeOverlays(), spectrum=True,
                                detect=lambda: None)
+        for _ in range(5):              # the floor learns the quiet room
+            monitor._process(self.quiet())
         for _ in range(3):
             monitor._process(self.bass(28000))
         self.assertGreater(monitor.bass, 0.8)
@@ -478,6 +480,8 @@ class TestBeatDetection(unittest.TestCase):
         """The whole point of the adaptive floor: no endless full brightness."""
         monitor = AudioMonitor(FakeOverlays(), spectrum=True,
                                detect=lambda: None, bass_adapt=2.0)
+        for _ in range(5):
+            monitor._process(self.quiet())
         for _ in range(5):
             monitor._process(self.bass(28000))
         bright = monitor.bass

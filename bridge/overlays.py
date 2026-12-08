@@ -591,9 +591,9 @@ class OverlayConfig(object):
         self.beat_sensitivity = 1.35
         self.audio_level_floor = -46.0
         self.audio_level_ceiling = -6.0
-        self.audio_bass_threshold = 0.35
-        self.audio_bass_adapt = 6.0
-        self.audio_bass_release = 0.25
+        self.audio_bass_threshold = 0.25
+        self.audio_bass_adapt = 5.0
+        self.audio_bass_release = 0.12
 
         for key, value in values.items():
             if hasattr(self, key):
@@ -1122,7 +1122,9 @@ class OverlayManager(object):
             frame = render_spectrum(self.num_leds, self.config,
                                     layer.spectrum, layer.hue_phase)
         elif self.config.audio_mode == "bass":
-            frame = render_bass(self.num_leds, self.config, layer.bass)
+            # No beat flash here: the gate itself is the pulse, and a
+            # second, differently timed multiplier would fight it.
+            return render_bass(self.num_leds, self.config, layer.bass)
         else:
             frame = render_vu(self.num_leds, self.config, layer.level,
                               layer.peak)

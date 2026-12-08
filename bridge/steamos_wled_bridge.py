@@ -148,9 +148,9 @@ OVERLAY_DEFAULTS = {
     "beat_sensitivity": "1.35",
     "audio_level_floor": "-46",
     "audio_level_ceiling": "-6",
-    "audio_bass_threshold": "0.35",
-    "audio_bass_adapt": "6.0",
-    "audio_bass_release": "0.25",
+    "audio_bass_threshold": "0.25",
+    "audio_bass_adapt": "5.0",
+    "audio_bass_release": "0.12",
 }
 
 # Wiring for the event sources; kept separate from the layer settings
@@ -991,10 +991,10 @@ class AudioRuntime(object):
     def _options(self):
         config = self.overlays.config
         return dict(
-            # The bass bands drive beat detection and the bass mode, so the
-            # filter bank is needed whenever the strip reacts to bass, not
-            # only in spectrum mode.
-            spectrum=(config.audio_mode in ("spectrum", "bass")
+            # The bass bands drive beat detection and the spectrum renderer;
+            # the bass ("subwoofer") gate works on the time-domain signal
+            # and needs neither.
+            spectrum=(config.audio_mode == "spectrum"
                       or config.beat_flash),
             agc=config.spectrum_agc,
             attack=config.spectrum_attack,

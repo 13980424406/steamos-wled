@@ -10,6 +10,7 @@ draw the strip the bridge would send.
 """
 
 import io
+import re
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -72,7 +73,25 @@ class DemoStreamTests(unittest.TestCase):
         with redirect_stdout(out):
             code = probe.main(["--demo", "--frames", "4"])
         self.assertEqual(code, 0)
-        self.assertEqual(len(out.getvalue().strip().splitlines()), 6)
+        lines = out.getvalue().splitlines()
+        frames = [line for line in lines
+                  if re.match(r"^\s*\d+\.\d\ds ", line)]
+        self.assertEqual(len(frames), 4)
+        self.assertIn("synthesised click track", lines[0])
+
+    def test_header_shows_the_bass_knobs(self):
+        config = probe.OverlayConfig()
+        config.audio_mode = "bass"
+        text = probe.header(config, demo=True)
+        self.assertIn("threshold", text)
+        self.assertIn("adapt", text)
+        self.assertIn("synthesised", text)
+
+    def test_header_shows_the_vu_window_otherwise(self):
+        config = probe.OverlayConfig()
+        text = probe.header(config, demo=False)
+        self.assertIn("default sink", text)
+        self.assertIn("window", text)
 
 
 if __name__ == "__main__":
