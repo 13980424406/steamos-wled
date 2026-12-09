@@ -259,6 +259,34 @@ class ValidateSettingsTests(unittest.TestCase):
         self.assertTrue(result["beat_flash"])
         self.assertEqual(result["beat_sensitivity"], 1.35)
 
+    def test_the_audio_colours_are_normalised_and_written(self):
+        result = admin_helper.validate_settings(dict(
+            self.settings,
+            audio_color_low=" 0, 255 ,0 ",
+            audio_color_high="255,0,0",
+            audio_solid_color="10,20,30",
+        ))
+        self.assertEqual(result["audio_color_low"], "0,255,0")
+        self.assertEqual(result["audio_solid_color"], "10,20,30")
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(
+            admin_helper._config_bytes(result, b"").decode("utf-8"))
+        self.assertEqual(
+            parser.get("steamos-wled", "audio_solid_color"), "10,20,30")
+
+    def test_bad_colours_are_rejected_with_the_setting_name(self):
+        from manager.i18n import translate
+
+        for value in ("12,300,4", "abc", "1,2", "1,2,3,4", "-1,0,0", ""):
+            with self.subTest(value=value):
+                settings = dict(self.settings, audio_color_low=value)
+                with self.assertRaises(ValueError) as caught:
+                    admin_helper.validate_settings(settings)
+                message = str(caught.exception)
+                self.assertIn(translate(
+                    "zh", "audio_color_invalid",
+                    setting="audio_color_low", value=value), message)
+
     def test_audio_user_is_not_a_setting_any_more(self):
         result = admin_helper.validate_settings(
             dict(self.settings, audio_user="deck"))

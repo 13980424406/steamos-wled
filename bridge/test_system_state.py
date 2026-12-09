@@ -749,6 +749,80 @@ class TestBeatDetection(unittest.TestCase):
         self.assertGreaterEqual(len(strengths), 4)
         self.assertGreater(max(strengths) - min(strengths), 0.01)
         self.assertLessEqual(max(strengths), 1.0)
+
+    def _period(self, renderer):
+        """One 0.5 s period (25 chunks) of a periodic synthetic pattern."""
+        return [renderer(index * 960) for index in range(25)]
+
+    def _count_beats(self, pattern, sensitivity, chunks=400):
+        overlay = FakeOverlays()
+        clock = [0.0]
+        monitor = AudioMonitor(overlay, spectrum=True, detect=lambda: None,
+                               beat_sensitivity=sensitivity,
+                               clock=lambda: clock[0])
+        for index in range(chunks):
+            clock[0] = index * 0.02 + 0.02
+            monitor._process(pattern[index % len(pattern)])
+        return sum(1 for beat in overlay.beats if beat > 0.0)
+
+    def test_a_held_note_never_flashes(self):
+        """A drone ripples ±5 %; the permissive end of the knob must not
+        turn that ripple into a strobe."""
+        import math
+
+        def held(start):
+            return [int(32767 * (
+                0.55 * math.sin(2 * math.pi * 55 * (start + index) / self.RATE)
+                + 0.20 * math.sin(
+                    2 * math.pi * 1200 * (start + index) / self.RATE)))
+                for index in range(960)]
+
+        pattern = self._period(held)
+        for sensitivity in (1.05, 1.35, 3.0):
+            with self.subTest(sensitivity=sensitivity):
+                self.assertEqual(
+                    self._count_beats(pattern, sensitivity), 0)
+
+    def test_the_sensitivity_knob_decides_how_small_a_rise_counts(self):
+        """The rise gate used to be a fixed 1.25, which a compressed mix
+        never reaches, and the knob only scaled the flux threshold — so it
+        did nothing. It now opens the gate itself."""
+        import math
+
+        def stepped(start):
+            samples = []
+            for index in range(960):
+                moment = (start + index) / self.RATE
+                amplitude = 0.62 if (moment % 0.5) < 0.06 else 0.58
+                samples.append(int(32767 * (
+                    amplitude * math.sin(2 * math.pi * 60 * moment)
+                    + 0.20 * math.sin(2 * math.pi * 1200 * moment))))
+            return samples
+
+        pattern = self._period(stepped)
+        permissive = self._count_beats(pattern, 1.05)
+        strict = self._count_beats(pattern, 3.0)
+        self.assertGreater(permissive, 0)
+        self.assertEqual(strict, 0)
+
+    def test_hi_hats_and_hiss_do_not_flash(self):
+        """Only the low end counts: a hat leaks a few percent into it."""
+        import math
+
+        def hat(start):
+            samples = []
+            for index in range(960):
+                moment = (start + index) / self.RATE
+                phase = moment % 0.5
+                value = 0.02 * math.sin(2 * math.pi * 55 * moment)
+                if phase < 0.03:
+                    value += (0.25 * math.exp(-phase / 0.01)
+                              * math.sin(2 * math.pi * 6000 * moment))
+                samples.append(int(32767 * value))
+            return samples
+
+        pattern = self._period(hat)
+        self.assertEqual(self._count_beats(pattern, 1.05), 0)
     """Pure-python band analyser: no numpy, no FFT tables."""
 
     RATE = 48000

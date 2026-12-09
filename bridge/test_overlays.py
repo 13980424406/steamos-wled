@@ -690,11 +690,22 @@ class TestSpectrumRendering(unittest.TestCase):
         self.assertEqual(manager.compose(now=now[0]),
                          reference.compose(now=now[0]))
 
-    def test_apply_beat_scales_and_clamps(self):
-        self.assertEqual(apply_beat([(100, 0, 0)], 1.0), [(170, 0, 0)])
-        self.assertEqual(apply_beat([(250, 250, 250)], 1.0),
-                         [(255, 255, 255)])
-        self.assertEqual(apply_beat([(10, 10, 10)], 0.0), [(10, 10, 10)])
+    def test_apply_beat_rests_on_a_baseline_and_lifts_on_a_beat(self):
+        # The layer sits at BEAT_BASELINE all the time, so a beat has
+        # somewhere to go: multiplying a full-brightness colour clipped and
+        # the flash was invisible at the saturated ends of a gradient.
+        self.assertEqual(apply_beat([(255, 0, 0)], 0.0), [(199, 0, 0)])
+        # A beat lifts it back to full and pushes a little towards white,
+        # which is the only way a pure primary can look brighter.
+        self.assertEqual(apply_beat([(255, 0, 0)], 1.0), [(255, 51, 51)])
+        self.assertEqual(apply_beat([(0, 255, 0)], 1.0), [(51, 255, 51)])
+        # Half a beat lands between the two.
+        half = apply_beat([(255, 0, 0)], 0.5)
+        self.assertGreater(half[0][0], 199)
+        self.assertEqual(half[0][1], 26)
+        # Unlit LEDs stay dark: a flash that lights the empty part of the
+        # bar reads as a second, unrelated effect.
+        self.assertEqual(apply_beat([(0, 0, 0)], 1.0), [(0, 0, 0)])
         self.assertEqual(apply_beat([], 1.0), [])
 
 

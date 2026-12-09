@@ -11,7 +11,7 @@ import subprocess
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import colorchooser, messagebox, ttk
 
 try:
     import pwd
@@ -100,6 +100,9 @@ DEFAULTS = {
     "audio_bass_threshold": "0.25",
     "audio_bass_adapt": "5.0",
     "audio_bass_release": "0.12",
+    "audio_color_low": "0,255,0",
+    "audio_color_high": "255,0,0",
+    "audio_solid_color": "0,174,239",
     "temp_hysteresis": "3",
     "temp_release": "2.0",
 }
@@ -127,9 +130,24 @@ PEAK_MODES = ("gradient", "solid")
 BEAT_MODE_EXCEPTIONS = ("bass",)
 BASS_ONLY_KEYS = ("audio_bass_threshold", "audio_bass_adapt",
                   "audio_bass_release")
+SOLID_COLOUR_MODES = ("solid", "pulse", "bass")
 
 
-def audio_control_states(mode, beat_flash=True):
+def parse_rgb(text):
+    """Parse the config file's ``R,G,B`` form, or return None."""
+    parts = str(text).split(",")
+    if len(parts) != 3:
+        return None
+    try:
+        channels = [int(part.strip()) for part in parts]
+    except ValueError:
+        return None
+    if any(channel < 0 or channel > 255 for channel in channels):
+        return None
+    return tuple(channels)
+
+
+def audio_control_states(mode, beat_flash=True, palette="spectrum"):
     """Return ``{control_key: enabled}`` for the audio settings of a mode.
 
     Pure function so it can be tested without a display; the manager only
@@ -140,6 +158,9 @@ def audio_control_states(mode, beat_flash=True):
     spectrum = mode == "spectrum"
     beat = mode not in BEAT_MODE_EXCEPTIONS
     bass = mode in BEAT_MODE_EXCEPTIONS
+    # The two ramp colours are read by `gradient` and by the frequency
+    # palette of `spectrum`; the single colour covers the rest.
+    ramp = mode == "gradient" or (spectrum and palette == "spectrum")
     states = {
         "audio_overlay": True,
         "audio_mode": True,
@@ -160,6 +181,9 @@ def audio_control_states(mode, beat_flash=True):
         # The guard sits in both detectors: the flash (every mode but bass)
         # and the bass gate itself.
         "audio_noise_guard": bass or (beat and bool(beat_flash)),
+        "audio_color_low": ramp,
+        "audio_color_high": ramp,
+        "audio_solid_color": mode in SOLID_COLOUR_MODES,
         "temp_hysteresis": True,
         "temp_release": True,
     }
@@ -186,6 +210,7 @@ EXTRA_SETTINGS = (
     "audio_threshold", "audio_level_floor", "audio_level_ceiling",
     "audio_noise_guard", "spectrum_gain", "spectrum_gamma",
     "audio_bass_threshold", "audio_bass_adapt", "audio_bass_release",
+    "audio_color_low", "audio_color_high", "audio_solid_color",
     "temp_hysteresis", "temp_release",
 )
 
@@ -377,7 +402,7 @@ class Manager(tk.Tk):
             self.language = load_language_preference()
         except (OSError, ValueError) as exc:
             self._language_preference_error = exc
-        self.minsize(640, 660)
+        self.minsize(620, 640)
         self.resizable(False, False)
         self._busy = False
         self._config_load_failed = False
@@ -413,6 +438,8 @@ class Manager(tk.Tk):
         outer.columnconfigure(1, weight=1)
 
         self._text_widgets = {}
+        self._colour_swatches = {}
+        self._colour_buttons = []
         self.language_var = tk.StringVar(value=LANGUAGE_NAMES[self.language])
         self._add_text_widget(
             "language",
@@ -489,6 +516,14 @@ class Manager(tk.Tk):
         self.audio_bass_release = tk.StringVar()
         self.temp_hysteresis = tk.StringVar()
         self.temp_release = tk.StringVar()
+        self.color_low = tk.StringVar()
+        self.color_high = tk.StringVar()
+        self.color_solid = tk.StringVar()
+        self.colour_vars = {
+            "audio_color_low": self.color_low,
+            "audio_color_high": self.color_high,
+            "audio_solid_color": self.color_solid,
+        }
         self.advanced_mode_hint = tk.StringVar()
 
         self.notebook = ttk.Notebook(outer)
@@ -679,51 +714,59 @@ class Manager(tk.Tk):
 
     def _build_regular_page(self, parent):
         row = 0
-        self.audio_direction_combo = self._code_combo(
-            parent, row, "audio_direction", self.audio_direction,
-            ("ltr", "rtl", "center"), "dir_")
-        self.audio_direction_combo.bind(
-            "<<ComboboxSelected>>", self._audio_direction_changed)
+        # Two settings per row in one table: a handful of short controls
+        # would otherwise each claim a full row and leave the right half of
+        # the page empty.
+        (self.audio_direction_combo, self.audio_release_entry,
+         self.audio_palette_combo, self.audio_agc_combo,
+         self.audio_attack_entry, self.audio_fall_entry,
+         self.audio_peak_hold_entry, self.audio_peak_fall_entry,
+         self.beat_flash_check, self.beat_sensitivity_entry) = self._pair_grid(
+            parent, row, (
+                ({"kind": "combo", "key": "audio_direction",
+                  "var": self.audio_direction,
+                  "codes": AUDIO_DIRECTION_CODES, "prefix": "dir_",
+                  "width": 17, "command": self._audio_direction_changed},
+                 {"kind": "entry", "key": "audio_release",
+                  "var": self.audio_release, "width": 7}),
+                ({"kind": "combo", "key": "audio_palette",
+                  "var": self.audio_palette,
+                  "codes": AUDIO_PALETTE_CODES, "prefix": "palette_",
+                  "width": 18, "command": self._audio_palette_changed},
+                 {"kind": "combo", "key": "spectrum_agc",
+                  "var": self.audio_agc,
+                  "codes": SPECTRUM_AGC_CODES, "prefix": "agc_",
+                  "width": 14, "command": self._audio_agc_changed}),
+                ({"kind": "entry", "key": "spectrum_attack",
+                  "var": self.audio_attack, "width": 7},
+                 {"kind": "entry", "key": "spectrum_release",
+                  "var": self.audio_fall, "width": 7}),
+                ({"kind": "entry", "key": "audio_peak_hold",
+                  "var": self.audio_peak_hold, "width": 7},
+                 {"kind": "entry", "key": "audio_peak_fall",
+                  "var": self.audio_peak_fall, "width": 7}),
+                ({"kind": "check", "key": "beat_flash",
+                  "var": self.beat_enabled,
+                  "command": self._beat_flash_toggled},
+                 {"kind": "entry", "key": "beat_sensitivity",
+                  "var": self.beat_sensitivity, "width": 7}),
+            ))
         row += 1
-        self.audio_release_entry = self._entry(
-            parent, row, "audio_release", self.audio_release)
-        row += 1
-        self.audio_palette_combo = self._code_combo(
-            parent, row, "audio_palette", self.audio_palette,
-            AUDIO_PALETTE_CODES, "palette_")
-        self.audio_palette_combo.bind(
-            "<<ComboboxSelected>>", self._audio_palette_changed)
-        row += 1
-        self.audio_agc_combo = self._code_combo(
-            parent, row, "spectrum_agc", self.audio_agc,
-            SPECTRUM_AGC_CODES, "agc_")
-        self.audio_agc_combo.bind(
-            "<<ComboboxSelected>>", self._audio_agc_changed)
-        row += 1
-        # Two numbers per row: the band-smoothing pair only matters for
-        # `spectrum`, the peak pair only for `gradient`/`solid`, so one row
-        # is always greyed.
-        self.audio_attack_entry, self.audio_fall_entry, \
-            self.audio_peak_hold_entry, self.audio_peak_fall_entry = \
-            self._entry_grid(
+        self.color_low_swatch, self.color_low_button, \
+            self.color_high_swatch, self.color_high_button, \
+            self.color_solid_swatch, self.color_solid_button = self._colour_row(
                 parent, row, (
-                    (("spectrum_attack", self.audio_attack),
-                     ("spectrum_release", self.audio_fall)),
-                    (("audio_peak_hold", self.audio_peak_hold),
-                     ("audio_peak_fall", self.audio_peak_fall)),
+                    ("audio_color_low", self.color_low),
+                    ("audio_color_high", self.color_high),
+                    ("audio_solid_color", self.color_solid),
                 ))
-        row += 1
-        self.beat_flash_check = self._check(
-            parent, row, "beat_flash", self.beat_enabled,
-            columnspan=3, pady=(10, 3))
-        self.beat_flash_check.configure(command=self._beat_flash_toggled)
-        row += 1
-        self.beat_sensitivity_entry = self._entry(
-            parent, row, "beat_sensitivity", self.beat_sensitivity)
         for variable in (self.audio_release, self.audio_attack,
                          self.audio_fall, self.beat_sensitivity,
                          self.audio_peak_hold, self.audio_peak_fall):
             variable.trace_add("write", self._schedule_live_preview)
+        for key, variable in self.colour_vars.items():
+            variable.trace_add(
+                "write", lambda *_args, k=key: self._colour_changed(k))
 
     def _build_advanced_page(self, parent):
         row = 0
@@ -829,6 +872,122 @@ class Manager(tk.Tk):
             frame.columnconfigure(column, weight=1, uniform="pair_entry")
         return tuple(entries)
 
+    def _pair_grid(self, parent, row, rows):
+        """Lay out two settings per line in one aligned table.
+
+        Each cell is a dict: ``kind`` is ``entry``, ``combo`` or ``check``;
+        ``key`` is the i18n key the language switch rewrites; ``var`` is the
+        variable it edits. Entries keep a fixed width instead of stretching
+        to the page edge, so numbers stay compact next to a combo.
+        """
+        frame = ttk.Frame(parent)
+        frame.grid(row=row, column=0, columnspan=3, sticky="ew")
+        widgets = []
+        for line, cells in enumerate(rows):
+            for index, cell in enumerate(cells):
+                base = 0 if index == 0 else 3
+                kind = cell["kind"]
+                if kind == "check":
+                    widget = ttk.Checkbutton(frame, variable=cell["var"])
+                    self._add_text_widget(cell["key"], widget)
+                    if cell.get("command"):
+                        widget.configure(command=cell["command"])
+                    widget.grid(row=line, column=base, columnspan=2,
+                                sticky="w", pady=4)
+                    widgets.append(widget)
+                    continue
+                self._add_text_widget(cell["key"], ttk.Label(frame)).grid(
+                    row=line, column=base, sticky="w",
+                    padx=(0 if index == 0 else 18, 6), pady=4)
+                if kind == "combo":
+                    widget = ttk.Combobox(
+                        frame, textvariable=cell["var"], state="readonly",
+                        width=cell.get("width", 16))
+                    widget._steamos_wled_codes = cell["codes"]
+                    widget._steamos_wled_prefix = cell["prefix"]
+                    if cell.get("command"):
+                        widget.bind("<<ComboboxSelected>>", cell["command"])
+                else:
+                    widget = ttk.Entry(frame, textvariable=cell["var"],
+                                       width=cell.get("width", 7))
+                widget.grid(row=line, column=base + 1, sticky="ew", pady=4)
+                widgets.append(widget)
+        for column in (0, 3):
+            frame.columnconfigure(column, uniform="pair_label")
+        # One width per column, like the advanced page: a combo and the
+        # entry next to it must line up instead of each keeping its own.
+        for column in (1, 4):
+            frame.columnconfigure(column, weight=1, uniform="pair_entry")
+        return tuple(widgets)
+
+    def _colour_row(self, parent, row, entries):
+        """One row of swatch + picker per colour, without text boxes."""
+        frame = ttk.Frame(parent)
+        frame.grid(row=row, column=0, columnspan=3, sticky="ew",
+                   pady=(6, 0))
+        created = []
+        for index, (key, variable) in enumerate(entries):
+            base = index * 3
+            self._add_text_widget(key, ttk.Label(frame)).grid(
+                row=0, column=base, sticky="w",
+                padx=(0 if index == 0 else 16, 6))
+            swatch = tk.Canvas(frame, width=26, height=18,
+                               highlightthickness=1,
+                               highlightbackground="#9a9a9a",
+                               background="#ffffff")
+            swatch._steamos_wled_key = key
+            swatch.grid(row=0, column=base + 1, sticky="w")
+            swatch.bind("<Button-1>",
+                        lambda _event, k=key: self._pick_colour(k))
+            button = ttk.Button(
+                frame, text=translate(self.language, "pick_color"),
+                command=lambda k=key: self._pick_colour(k))
+            button.grid(row=0, column=base + 2, sticky="w", padx=(6, 0))
+            self._colour_swatches[key] = swatch
+            self._colour_buttons.append(button)
+            self._draw_swatch(swatch, variable)
+            created.extend((swatch, button))
+        for column in range(0, 9, 3):
+            frame.columnconfigure(column, uniform="colour_label")
+        return tuple(created)
+
+    def _draw_swatch(self, swatch, variable, enabled=True):
+        swatch.delete("all")
+        colour = parse_rgb(variable.get())
+        if colour is None:
+            fill = "#b0b0b0"
+            swatch.create_text(13, 9, text="?", fill="#404040")
+        else:
+            if not enabled:
+                # Mix towards the panel background instead of hiding it:
+                # the value stays readable while the mode ignores it.
+                colour = tuple(int(round(c + (240 - c) * 0.62)) for c in colour)
+            fill = "#%02x%02x%02x" % colour
+        swatch.configure(background=fill)
+        swatch.create_rectangle(0, 0, 26, 18, outline="", fill=fill)
+
+    def _colour_changed(self, key):
+        swatch = self._colour_swatches.get(key)
+        if swatch is not None:
+            states = audio_control_states(
+                self._audio_mode_value, self.beat_enabled.get(),
+                self._audio_palette_value)
+            self._draw_swatch(swatch, self.colour_vars[key],
+                              states.get(key, True))
+        self._schedule_live_preview()
+
+    def _pick_colour(self, key):
+        variable = self.colour_vars[key]
+        current = parse_rgb(variable.get()) or (0, 0, 0)
+        result = colorchooser.askcolor(
+            color="#%02x%02x%02x" % current,
+            title=translate(self.language, "color_pick_title",
+                            label=translate(self.language, key)),
+            parent=self)
+        if not result or result[0] is None:
+            return
+        variable.set("%d,%d,%d" % tuple(int(round(c)) for c in result[0]))
+
     def _duration_entry(self, parent, row, label, variable):
         self._add_text_widget(label, ttk.Label(parent)).grid(
             row=row, column=1, sticky="e", padx=(8, 6), pady=4
@@ -912,6 +1071,11 @@ class Manager(tk.Tk):
             "audio_bass_release": self.audio_bass_release_entry,
             "temp_hysteresis": self.temp_hysteresis_entry,
             "temp_release": self.temp_release_entry,
+            "audio_color_low": (self.color_low_swatch, self.color_low_button),
+            "audio_color_high": (self.color_high_swatch,
+                                 self.color_high_button),
+            "audio_solid_color": (self.color_solid_swatch,
+                                  self.color_solid_button),
         }
 
     def _apply_audio_control_states(self):
@@ -922,18 +1086,21 @@ class Manager(tk.Tk):
         """
         widgets = self._audio_control_widgets()
         states = audio_control_states(self._audio_mode_value,
-                                      self.beat_enabled.get())
+                                      self.beat_enabled.get(),
+                                      self._audio_palette_value)
         self.advanced_mode_hint.set(translate(
             self.language, "advanced_mode_hint",
             mode=translate(self.language, "audio_" + self._audio_mode_value)))
         for key, widget in widgets.items():
             enabled = states.get(key, True)
-            if isinstance(widget, ttk.Combobox):
-                widget.configure(state="readonly" if enabled else "disabled")
-            elif isinstance(widget, ttk.Checkbutton):
-                widget.configure(state="normal" if enabled else "disabled")
-            else:
-                widget.configure(state="normal" if enabled else "disabled")
+            for item in widget if isinstance(widget, tuple) else (widget,):
+                if isinstance(item, tk.Canvas):
+                    self._draw_swatch(item, self.colour_vars[key], enabled)
+                elif isinstance(item, ttk.Combobox):
+                    item.configure(state="readonly" if enabled
+                                   else "disabled")
+                else:
+                    item.configure(state="normal" if enabled else "disabled")
             label = self._text_widgets.get(key)
             if isinstance(label, ttk.Label):
                 # ttk labels have no -foreground; use a muted style.
@@ -967,6 +1134,8 @@ class Manager(tk.Tk):
         self._audio_palette_value = self._code_from_label(
             self.audio_palette, AUDIO_PALETTE_CODES,
             "palette_", self._audio_palette_value)
+        # The palette decides whether the two ramp colours are read at all.
+        self._apply_audio_control_states()
         self._schedule_live_preview()
 
     def _audio_agc_changed(self, _event=None):
@@ -1048,7 +1217,18 @@ class Manager(tk.Tk):
                 self.audio_bass_adapt.get(), 5.0),
             "audio_bass_release": "%g" % _as_float(
                 self.audio_bass_release.get(), 0.12),
+            "audio_color_low": self._colour_value(self.color_low, "0,255,0"),
+            "audio_color_high": self._colour_value(self.color_high,
+                                                   "255,0,0"),
+            "audio_solid_color": self._colour_value(self.color_solid,
+                                                    "0,174,239"),
         }
+
+    @staticmethod
+    def _colour_value(variable, default):
+        """The colour a live push should carry; the default if unparseable."""
+        colour = parse_rgb(variable.get())
+        return "%d,%d,%d" % colour if colour else default
 
     def _schedule_live_preview(self, *_args):
         """Debounce edits so dragging a value does not flood the socket."""
@@ -1120,6 +1300,8 @@ class Manager(tk.Tk):
         self.title(translate(self.language, "title"))
         for key, widget in self._text_widgets.items():
             widget.configure(text=translate(self.language, key))
+        for button in self._colour_buttons:
+            button.configure(text=translate(self.language, "pick_color"))
         for tab, key in self._tabs:
             self.notebook.tab(tab, text=translate(self.language, key))
         for tab, key in self._level_tabs:
@@ -1305,6 +1487,10 @@ class Manager(tk.Tk):
             settings.get("audio_bass_release", "0.12"))
         self.temp_hysteresis.set(settings.get("temp_hysteresis", "3"))
         self.temp_release.set(settings.get("temp_release", "2.0"))
+        self.color_low.set(settings.get("audio_color_low", "0,255,0"))
+        self.color_high.set(settings.get("audio_color_high", "255,0,0"))
+        self.color_solid.set(
+            settings.get("audio_solid_color", "0,174,239"))
         self._apply_language()
         if self._config_load_failed:
             self.save_button.configure(state="disabled")
@@ -1378,6 +1564,11 @@ class Manager(tk.Tk):
             "audio_bass_release": self.audio_bass_release.get(),
             "temp_hysteresis": self.temp_hysteresis.get(),
             "temp_release": self.temp_release.get(),
+            "audio_color_low": self._colour_value(self.color_low, "0,255,0"),
+            "audio_color_high": self._colour_value(self.color_high,
+                                                   "255,0,0"),
+            "audio_solid_color": self._colour_value(self.color_solid,
+                                                    "0,174,239"),
         }
 
     def _admin_command(self, args):
@@ -1612,6 +1803,12 @@ class Manager(tk.Tk):
             "%g" % validated["temp_hysteresis"],
             "--temp-release",
             "%g" % validated["temp_release"],
+            "--audio-color-low",
+            validated["audio_color_low"],
+            "--audio-color-high",
+            validated["audio_color_high"],
+            "--audio-solid-color",
+            validated["audio_solid_color"],
         ]
         if self.has_autostart:
             args.extend(

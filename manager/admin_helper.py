@@ -40,6 +40,14 @@ VALID_USB_BAUDS = {
 VALID_USB_PROTOCOLS = {"adalight", "json"}
 SYSTEMCTL_TIMEOUT = 30
 
+# The three audio colours the manager edits; the bridge defaults have to
+# match (see AUDIO_SPEC in bridge/overlays.py).
+DEFAULT_COLORS = {
+    "audio_color_low": (0, 255, 0),
+    "audio_color_high": (255, 0, 0),
+    "audio_solid_color": (0, 174, 239),
+}
+
 OVERLAY_BOOLEAN_DEFAULTS = {
     "notify_overlay": True,
     "achievement_overlay": True,
@@ -51,6 +59,21 @@ OVERLAY_BOOLEAN_DEFAULTS = {
     "audio_overlay": False,
     "beat_flash": True,
 }
+
+
+def _colour_setting(settings, key, language="zh"):
+    """Validate an ``R,G,B`` colour and return it normalised."""
+    raw = settings.get(key, "%d,%d,%d" % DEFAULT_COLORS[key])
+    parts = str(raw).split(",")
+    try:
+        channels = [int(part.strip()) for part in parts]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(translate(language, "audio_color_invalid",
+                                   setting=key, value=raw)) from exc
+    if len(channels) != 3 or any(c < 0 or c > 255 for c in channels):
+        raise ValueError(translate(language, "audio_color_invalid",
+                                   setting=key, value=raw))
+    return "%d,%d,%d" % tuple(channels)
 
 
 def _bool_setting(settings, key, default, language="zh"):
@@ -132,6 +155,8 @@ def validate_settings(settings, language="zh"):
         raise ValueError(
             translate(language, "overlay_numeric_invalid")
         ) from exc
+    colours = {key: _colour_setting(settings, key, language)
+               for key in DEFAULT_COLORS}
 
     if not 0.0 <= blend <= 1.0:
         raise ValueError(translate(language, "overlay_blend_range"))
@@ -237,6 +262,7 @@ def validate_settings(settings, language="zh"):
         "temp_hysteresis": temp_hysteresis,
         "temp_release": temp_release,
     }
+    result.update(colours)
     result.update(overlay_flags)
     return result
 
@@ -408,6 +434,9 @@ def _config_bytes(settings, original):
         "audio_bass_release": "%g" % settings["audio_bass_release"],
         "temp_hysteresis": "%g" % settings["temp_hysteresis"],
         "temp_release": "%g" % settings["temp_release"],
+        "audio_color_low": settings["audio_color_low"],
+        "audio_color_high": settings["audio_color_high"],
+        "audio_solid_color": settings["audio_solid_color"],
     }
     for key, value in values.items():
         config.set(section, key, value)
@@ -661,6 +690,9 @@ def main(argv=None):
     apply_parser.add_argument("--audio-bass-release", default="0.12")
     apply_parser.add_argument("--temp-hysteresis", default="3")
     apply_parser.add_argument("--temp-release", default="2.0")
+    apply_parser.add_argument("--audio-color-low", default="0,255,0")
+    apply_parser.add_argument("--audio-color-high", default="255,0,0")
+    apply_parser.add_argument("--audio-solid-color", default="0,174,239")
 
     uninstall_parser = subparsers.add_parser("uninstall")
     uninstall_parser.add_argument("--remove-config", action="store_true")

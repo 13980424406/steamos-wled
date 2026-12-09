@@ -410,6 +410,21 @@ shows one of four meters (`audio_mode`):
 | `spectrum` | 16 log-spaced frequency bands laid across the strip, colored by pitch |
 | `bass` | Subwoofer look: the whole strip slams on with the low end and goes black between hits |
 
+Three colour keys decide what the strip actually shows, and the manager's
+**Audio → Regular** page edits them directly (a swatch plus **Pick…**; the
+change applies live):
+
+| Setting | Manager label | Read by |
+| --- | --- | --- |
+| `audio_color_low` | Low colour | `gradient`, and `spectrum` while its palette is the frequency ramp |
+| `audio_color_high` | High colour | same (the high end of that ramp) |
+| `audio_solid_color` | Main colour | `solid`, `pulse`, `bass` |
+
+The format is still `R,G,B` (0–255) from the configuration file; out-of-range
+values are rejected instead of silently clamped. Colours a mode does not read
+are greyed out — in `bass` the two ramp ends fade away and only the main
+colour stays editable.
+
 `bass` watches only the low end (a 120 Hz one-pole low pass, measured in
 the time domain) and turns the strip into a single strobe: loud bass slams
 it on, quiet bass blacks it out. Two things move together with the hit —
@@ -532,7 +547,7 @@ reactive usermod exposes:
 | `spectrum_agc` (`off`/`normal`/`vivid`/`lazy`) | Automatic gain control: each band is divided by its own slowly decaying peak, so quiet music still fills the strip |
 | `spectrum_attack`, `spectrum_release` | Per-band smoothing of the spectrum bars: how fast a band follows a rise and a fall (0.05–1, higher = snappier) |
 | `audio_palette` (`spectrum`/`hue`/`ratio`) | Colors: fixed gradient by pitch, one hue rotating with the bass (the liveliest), or one color mixed from bass/mid/treble energy |
-| `beat_flash`, `beat_sensitivity` | Short global brightness pulse on detected bass onsets (measured on the low end in the time domain) |
+| `beat_flash`, `beat_sensitivity` | Short global brightness pulse on detected bass onsets (measured on the low end in the time domain); the knob decides both how small a rise counts and the flux threshold |
 | `audio_noise_guard` | Noise rejection for beats and the bass gate (1 = default, 0 = off) |
 | `audio_level_floor`, `audio_level_ceiling` | dBFS window of the VU meter (defaults −46…−6) |
 
@@ -543,6 +558,25 @@ of the audio tab: they are tuned once while watching the dBFS readout, not
 while playing. The knobs there still follow the VU mode — the bass
 ones grey out unless `bass` is selected, and so on — and each one can be
 auditioned live like the rest of the audio tab.
+
+**What the beat flash actually does.** The VU picture rests at **78 %
+brightness** (`BEAT_BASELINE`) and every detected low-end hit pushes it back
+to 100 % plus a 20 % push towards white (`BEAT_WHITE`), decaying as
+`exp(-t/0.18 s)` — about 0.2 s of visible lift. It rests low rather than
+multiplying a full-brightness frame because the ends of a gradient are pure
+`(0,255,0)` and `(255,0,0)`: multiplying those clips at 255 and leaves the
+two LEDs that should flash brightest completely unchanged. That clipping was
+the main reason the old flash looked like it did nothing. Turning the switch
+off keeps the baseline, so the brightness does not jump when it is toggled,
+and the subwoofer mode never adds this layer (its gate is the pulse).
+
+Detection only counts a **rise in the low end**: above the last 100 ms mean
+by a margin, above an adaptive flux threshold, on a low end that is actually
+audible (`BEAT_MIN_LEVEL`), and at least 180 ms after the previous hit.
+`beat_sensitivity` is a threshold multiplier: the lower it is, the more
+counts (`1.05` accepts a 7 % step, `3.0` only real kicks). Heavily compressed
+mixes whose low end sits pinned at full scale may not trigger anything at the
+default `1.35` — which is exactly what the knob is for; try `1.05`–`1.2`.
 
 ### Checking the detector itself
 
@@ -637,17 +671,18 @@ settings are wrong for the music. Three things matter:
    | Bar always near full, tiny movement | raise `audio_level_floor` to −30 (or lower `audio_level_ceiling`) |
    | Bars twitch instead of pulsing | lower `spectrum_attack` (0.5), raise `spectrum_release` (0.4) |
    | Quiet passages look dead | `spectrum_agc = vivid`; for the opposite, `off` |
-   | Flash misses the kick | lower `beat_sensitivity` (1.2), keep `beat_flash = true` |
+   | Flash misses the kick | lower `beat_sensitivity` (1.2, down to 1.05); compressed masters need this, keep `beat_flash = true` |
    | Flash on every hi-hat | raise `beat_sensitivity` (1.6–2.0) |
+   | Flash invisible at the strip ends | fixed: the VU layer rests at 78 % and a beat lifts it to 100 % with a hint of white; toggle `beat_flash` to compare |
    | Bottom LEDs never move | raise `spectrum_gain` (1.2–1.5) |
    | Bass mode holds too long | lower `audio_bass_adapt` (3–4 s) |
    | Bass mode glow too long | lower `audio_bass_release` (0.1–0.15 s) |
    | Bass mode not sensitive enough | lower `audio_bass_threshold` (0.2–0.25) |
    | Random LEDs light up, live strip is clean | the LED is not in the frame we send: `num_leds` must equal the real strip length (nothing is queried; the frame is exactly `num_leds` long) |
 
-   Beats are detected on the *first three bands* (≈40–90 Hz) and on the
-   *rise* of their energy, not on the absolute level: a kick that lands on
-   top of a sustained bassline still flashes.
+   Beats are detected on a *rise* of the low-end (time-domain) energy, not
+   on the absolute level: a kick that lands on top of a sustained bassline
+   still flashes, while a drone, hi-hats and hiss do not.
 
 There is no user setting for the capture account: the bridge **detects**
 the desktop session owner itself, from the live PipeWire/PulseAudio socket
@@ -808,17 +843,18 @@ Open **SteamOS WLED Settings** from the desktop application menu, or run
   is active, and hands it back after the delay once the CPU cools down.
 - **Audio** — the **master switch** (`Audio VU meter`) and the **master
   branch** (`VU mode`) sit at the top, and everything sound-related is their
-  child, split into two panels. *Regular* holds VU direction, the hold time
-  after silence, spectrum palette/auto gain/band smoothing, the
-  gradient/solid peak marker and beat detection. *Advanced* holds the knobs
-  that rarely change: audio overlay trigger level, the dBFS window, noise
-  guard, spectrum gain/gamma and the three bass-gate settings. The
-  advanced panel names the current VU mode, and both panels grey out what
-  that mode does not read.
+  child, split into two panels. *Regular* lays two controls per row: VU
+  direction / hold after silence, palette / auto gain, the two band-smoothing
+  and two peak numbers, beat flash / sensitivity, and a last row with the
+  **three colours** (low, high, main — click the swatch or **Pick…** to open
+  the palette, applied live). *Advanced* holds the knobs that rarely change:
+  audio overlay trigger level, the dBFS window, noise guard, spectrum
+  gain/gamma and the three bass-gate settings. The advanced panel names the
+  current VU mode, and both panels grey out what that mode does not read.
 
 | Output | Event effects | Temperature | Audio - regular | Audio - advanced |
 | --- | --- | --- | --- | --- |
-| ![Output tab: WLED host, port, LED count and USB settings](docs/images/manager-output-en.png) | ![Event effects tab: overlay policy, durations and test buttons](docs/images/manager-events-en.png) | ![Temperature tab: indicator switch, warm/hot thresholds, LED count, hysteresis and release delay](docs/images/manager-temperature-en.png) | ![Audio tab, regular panel: the master switch and VU mode on top, then direction, hold time, palette, gain, peak marker and beats](docs/images/manager-audio-normal-en.png) | ![Audio tab, advanced panel: trigger level, dBFS window, noise guard and bass knobs, greyed for the current VU mode](docs/images/manager-audio-advanced-en.png) |
+| ![Output tab: WLED host, port, LED count and USB settings](docs/images/manager-output-en.png) | ![Event effects tab: overlay policy, durations and test buttons](docs/images/manager-events-en.png) | ![Temperature tab: indicator switch, warm/hot thresholds, LED count, hysteresis and release delay](docs/images/manager-temperature-en.png) | ![Audio tab, regular panel: the master switch and VU mode on top, then two columns of direction, hold, palette, gain, smoothing, peak, beats and the three colours](docs/images/manager-audio-normal-en.png) | ![Audio tab, advanced panel: trigger level, dBFS window, noise guard and bass knobs, greyed for the current VU mode](docs/images/manager-audio-advanced-en.png) |
 
 Audio controls apply to the running service **as soon as they change**,
 without saving: the manager debounces edits for 250 ms and sends a
@@ -838,12 +874,13 @@ polling; a stopped service simply leaves the widget dark. Next to it the
 window shows the analysed **input level in dBFS** — the fastest way to see
 a capture stream that the system mixer has faded down.
 
-| VU mode | Direction | Palette / auto gain / band smoothing | Peak hold / fall | Beat flash |
-| --- | --- | --- | --- | --- |
-| Gradient, Solid | yes | no | yes | yes |
-| Pulse | no (whole bar) | no | no | yes |
-| Spectrum | yes | yes | no | yes |
-| Subwoofer (bass) | yes — the bar fills from one end | no | no | no — the gate *is* the pulse |
+| VU mode | Direction | Palette / auto gain / band smoothing | Peak hold / fall | Beat flash | Low/high colour | Main colour |
+| --- | --- | --- | --- | --- | --- | --- |
+| Gradient | yes | no | yes | yes | yes | no |
+| Solid | yes | no | yes | yes | no | yes |
+| Pulse | no (whole bar) | no | no | yes | no | yes |
+| Spectrum | yes | yes | no | yes | only with the frequency palette | no |
+| Subwoofer (bass) | yes — the bar fills from one end | no | no | no — the gate *is* the pulse | no | yes |
 
 Beat *sensitivity* follows the flash switch: it is greyed out when the
 flash is off, because nothing reads it then. The hold time after silence

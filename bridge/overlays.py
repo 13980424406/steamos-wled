@@ -138,6 +138,12 @@ MIN_VISIBLE_SCALE = 0.008
 # before those frames are trusted as "the machine is awake again".
 BLACKOUT_WAKE_GRACE = 1.5
 
+# The VU layer rests at BEAT_BASELINE all the time and a beat lifts it back
+# to full brightness (plus a hint of white). Resting at full brightness left
+# the flash with nowhere to go: every channel was already clipped.
+BEAT_BASELINE = 0.78
+BEAT_WHITE = 0.20
+
 
 def clamp(value, low, high):
     return max(low, min(high, value))
@@ -492,12 +498,30 @@ def render_spectrum(num_leds, config, spectrum, hue_phase=0.0):
 
 
 def apply_beat(frame, beat):
-    """Add a short global brightness pulse on top of a rendered frame."""
-    if beat <= 0 or not frame:
-        return frame
-    factor = 1.0 + 0.7 * clamp(beat, 0.0, 1.0)
-    return [tuple(min(255, int(round(channel * factor))) for channel in pixel)
-            for pixel in frame]
+    """Sit the frame on its baseline and lift it on a beat.
+
+    A plain multiplier could not be seen: the bar is drawn at full colour,
+    so every channel already at 255 clipped and stayed 255 — the flash only
+    showed in the middle of a gradient and never at the saturated ends. The
+    layer therefore rests at ``BEAT_BASELINE`` and a beat pushes it back to
+    full brightness, plus a small push towards white so even a pure primary
+    colour reacts.
+    """
+    level = clamp(beat, 0.0, 1.0)
+    factor = BEAT_BASELINE + (1.0 - BEAT_BASELINE) * level
+    white = BEAT_WHITE * level
+    out = []
+    for pixel in frame:
+        if not any(pixel):
+            # Lit-up empty LEDs would read as a second, unrelated effect.
+            out.append(pixel)
+            continue
+        scaled = [min(255, int(round(channel * factor))) for channel in pixel]
+        if white:
+            scaled = [min(255, int(round(channel + (255 - channel) * white)))
+                      for channel in scaled]
+        out.append(tuple(scaled))
+    return out
 
 
 def render_vu(num_leds, config, level, peak):

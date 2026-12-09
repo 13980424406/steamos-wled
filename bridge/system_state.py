@@ -87,9 +87,24 @@ BEAT_DECAY = 0.90
 # integrates a different phase) and without this the detector fires at the
 # refractory limit, ~5.5 "beats" per second on a drone. Measured peak-to-mean
 # over 100 ms: held tones 40-110 Hz stay at 1.03-1.09, real hits never drop
-# below 1.41 (sparse kick over a continuous sub), so 1.25 separates them.
+# below 1.41 (sparse kick over a continuous sub), so 1.25 separates them at
+# the strict end of the sensitivity range.
 BEAT_RISE_RATIO = 1.25
 BEAT_MEAN_CHUNKS = 5
+# The rise gate above is what actually refused compressed material: its low
+# end is pinned, so the ratio to the running mean never reaches 1.25 and no
+# beat fires at all. The gate therefore follows the sensitivity knob (which
+# is a threshold multiplier: 1.05 catches the most, 3.0 the least) between
+# a permissive 1.05 and the 1.25 above. 1.05 is also the ripple of a held
+# note, so the permissive end still does not flash on a drone.
+BEAT_MIN_RISE_RATIO = 1.05
+BEAT_MIN_SENSITIVITY = 1.05
+BEAT_MAX_SENSITIVITY = 3.0
+# A rise in a low end that is barely there is not a drum: hi-hats and hiss
+# leak a few percent into the low band, and with the permissive gate above
+# they would flash on every bar. 0.05 of the linear low-band level keeps a
+# quiet master working (a gain of 0.12 still reaches it) while hiss does not.
+BEAT_MIN_LEVEL = 0.05
 
 # The "bass" mode lights the whole strip on a loud low end. It measures the
 # low end in the time domain (two cascaded one-pole low passes, linear RMS)
@@ -1205,9 +1220,12 @@ class AudioMonitor(object):
         rate no matter what is playing. A flat spectrum (noise, a fan, a
         microphone) is refused, because its fluctuations are not beats.
 
-        A hit also has to stand out from the last 100 ms (``BEAT_RISE_RATIO``),
-        so a held note - whose chunk RMS ripples as the phase of the note
-        drifts through each 20 ms window - cannot be counted as a drum roll.
+        A hit also has to stand out from the last 100 ms, so a held note -
+        whose chunk RMS ripples as the phase of the note drifts through
+        each 20 ms window - cannot be counted as a drum roll. How far it
+        has to stand out follows ``beat_sensitivity``: the knob is a
+        threshold multiplier, so 1.05 lets the smallest rise through and
+        3.0 keeps the original, strict gate.
         """
         previous = self._bass_previous
         self._bass_previous = bass_level
@@ -1221,11 +1239,18 @@ class AudioMonitor(object):
 
         if not self.beat_flash or clarity <= 0.2:
             return 0.0
-        if bass_level <= recent * BEAT_RISE_RATIO:
+        if bass_level < BEAT_MIN_LEVEL:
+            return 0.0
+        span = BEAT_MAX_SENSITIVITY - BEAT_MIN_SENSITIVITY
+        rise = BEAT_MIN_RISE_RATIO + (
+            BEAT_RISE_RATIO - BEAT_MIN_RISE_RATIO) * (
+                self.beat_sensitivity - BEAT_MIN_SENSITIVITY) / span
+        if bass_level <= recent * rise:
             return 0.0
         threshold = max(self._flux * self.beat_sensitivity,
                         BEAT_RELATIVE_FLOOR * self._bass_slow,
-                        BEAT_MIN_FLUX * self._bass_agc)
+                        BEAT_MIN_FLUX * self._bass_agc
+                        * self.beat_sensitivity)
         if flux <= threshold or flux <= 0.0:
             return 0.0
         now = self._clock()

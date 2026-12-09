@@ -283,7 +283,7 @@ class PreviewPollTests(unittest.TestCase):
         # The switch and the mode selector are not inside either panel.
         self.assertIs(window.audio_enabled_check.master, window.audio_tab)
         self.assertIs(window.audio_mode_combo.master, window.audio_tab)
-        self.assertIs(window.audio_direction_combo.master,
+        self.assertIs(window.audio_direction_combo.master.master,
                       window.regular_page)
         self.assertIs(window.spectrum_gain_entry.master.master,
                       window.advanced_page)
@@ -312,10 +312,80 @@ class PreviewPollTests(unittest.TestCase):
         self.assertEqual(attack.winfo_x(), hold.winfo_x())
         self.assertEqual(release.winfo_x(), fall.winfo_x())
         self.assertLess(attack.winfo_x(), release.winfo_x())
-        # ... and the last entry ends where the single-value rows end.
-        single = window.beat_sensitivity_entry
-        self.assertEqual(fall.winfo_rootx() + fall.winfo_width(),
-                         single.winfo_rootx() + single.winfo_width())
+        # ... and the pairs sit on one line instead of stacking.
+        self.assertEqual(attack.winfo_y(), release.winfo_y())
+        self.assertEqual(hold.winfo_y(), fall.winfo_y())
+        self.assertLess(attack.winfo_y(), hold.winfo_y())
+
+    def test_the_regular_page_pairs_each_setting_with_another(self):
+        """One control per row left the right half of the page empty."""
+        window = self.window
+        window.notebook.select(window.audio_tab)
+        window.update()
+        for left, right in ((window.audio_direction_combo,
+                             window.audio_release_entry),
+                            (window.audio_palette_combo,
+                             window.audio_agc_combo),
+                            (window.beat_flash_check,
+                             window.beat_sensitivity_entry)):
+            self.assertIs(left.master, right.master)
+            self.assertEqual(left.winfo_y(), right.winfo_y())
+            self.assertGreater(right.winfo_x(), left.winfo_x())
+        # Every control in the table shares one width per column, so a
+        # combo and the number next to it line up.
+        self.assertEqual(window.audio_release_entry.winfo_width(),
+                         window.audio_direction_combo.winfo_width())
+        self.assertEqual(window.audio_agc_combo.winfo_width(),
+                         window.audio_palette_combo.winfo_width())
+
+    def test_the_colour_row_greys_by_mode_and_palette(self):
+        from manager.i18n import translate
+
+        window = self.window
+        for mode, ramp, solid in (("gradient", "normal", "disabled"),
+                                  ("solid", "disabled", "normal"),
+                                  ("pulse", "disabled", "normal"),
+                                  ("bass", "disabled", "normal")):
+            with self.subTest(mode=mode):
+                window.audio_mode.set(
+                    translate(window.language, "audio_" + mode))
+                window._audio_mode_changed()
+                self.assertEqual(self._state(window.color_low_button), ramp)
+                self.assertEqual(self._state(window.color_solid_button),
+                                 solid)
+        window.audio_mode.set(translate(window.language, "audio_spectrum"))
+        window._audio_mode_changed()
+        window.audio_palette.set(
+            translate(window.language, "palette_spectrum"))
+        window._audio_palette_changed()
+        self.assertEqual(self._state(window.color_low_button), "normal")
+        window.audio_palette.set(translate(window.language, "palette_hue"))
+        window._audio_palette_changed()
+        self.assertEqual(self._state(window.color_low_button), "disabled")
+        self.assertEqual(self._state(window.color_high_button), "disabled")
+
+    def test_picking_a_colour_updates_the_value_and_the_push(self):
+        from unittest import mock
+        from manager import steamos_wled_manager as manager_module
+
+        window = self.window
+        with mock.patch.object(manager_module, "colorchooser") as chooser:
+            chooser.askcolor.return_value = ((12, 34, 56), "#0c2238")
+            window._pick_colour("audio_color_low")
+        self.assertEqual(window.color_low.get(), "12,34,56")
+        self.assertEqual(
+            window._audio_live_payload()["audio_color_low"], "12,34,56")
+
+    def test_a_cancelled_picker_keeps_the_colour(self):
+        from unittest import mock
+        from manager import steamos_wled_manager as manager_module
+
+        window = self.window
+        window.color_solid.set("1,2,3")
+        with mock.patch.object(manager_module, "colorchooser") as chooser:
+            chooser.askcolor.return_value = (None, None)
+            window._pick_colour("audio_solid_color")
+        self.assertEqual(window.color_solid.get(), "1,2,3")
 
     def test_greying_follows_the_selected_mode(self):
         from manager.i18n import translate

@@ -95,10 +95,42 @@ class SettingsParityTests(unittest.TestCase):
         manager_keys = set(EXTRA_SETTINGS) | {"audio_mode", "audio_overlay"}
         for mode in AUDIO_MODE_CODES:
             for beat_flash in (True, False):
-                with self.subTest(mode=mode, beat_flash=beat_flash):
-                    unknown = set(audio_control_states(mode, beat_flash))
-                    unknown -= manager_keys
-                    self.assertEqual(sorted(unknown), [])
+                for palette in ("spectrum", "hue", "ratio"):
+                    with self.subTest(mode=mode, beat_flash=beat_flash,
+                                      palette=palette):
+                        unknown = set(audio_control_states(
+                            mode, beat_flash, palette))
+                        unknown -= manager_keys
+                        self.assertEqual(sorted(unknown), [])
+
+    def test_every_colour_the_bridge_reads_is_editable(self):
+        # A colour the bridge honours but the manager cannot reach would be
+        # a file-only knob again.
+        for key in overlays.AUDIO_COLOR_KEYS:
+            with self.subTest(key=key):
+                self.assertIn(key, DEFAULTS)
+                self.assertIn(key, EXTRA_SETTINGS)
+                self.assertIn(key, audio_control_states("gradient"))
+
+    def test_the_ramp_colours_follow_the_frequency_palette(self):
+        # `spectrum` only reads the two ramp colours with the default
+        # palette; with `hue` or `ratio` they do nothing.
+        self.assertTrue(audio_control_states("spectrum", True,
+                                             "spectrum")["audio_color_low"])
+        for palette in ("hue", "ratio"):
+            with self.subTest(palette=palette):
+                states = audio_control_states("spectrum", True, palette)
+                self.assertFalse(states["audio_color_low"])
+                self.assertFalse(states["audio_color_high"])
+
+    def test_the_single_colour_covers_every_mode_that_uses_it(self):
+        for mode in ("solid", "pulse", "bass"):
+            with self.subTest(mode=mode):
+                self.assertTrue(audio_control_states(mode)["audio_solid_color"])
+        for mode in ("gradient", "spectrum"):
+            with self.subTest(mode=mode):
+                self.assertFalse(
+                    audio_control_states(mode)["audio_solid_color"])
 
 
 if __name__ == "__main__":
