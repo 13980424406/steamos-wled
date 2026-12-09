@@ -632,18 +632,18 @@ class Manager(tk.Tk):
         self.audio_agc_combo.bind(
             "<<ComboboxSelected>>", self._audio_agc_changed)
         row += 1
-        # Two numeric pairs per row keeps the window inside a 1280x800
-        # desktop: the spectrum pair only matters for `spectrum`, the peak
-        # pair only for `gradient`/`solid`, so one pair is always greyed.
-        self.audio_attack_entry, self.spectrum_fall_pair = self._entry_pairs(
-            parent, row, "spectrum_attack", self.audio_attack,
-            "spectrum_release", self.audio_fall)
-        self.audio_fall_entry = self.spectrum_fall_pair
-        row += 1
-        self.audio_peak_hold_entry, self.audio_peak_fall_entry = \
-            self._entry_pairs(
-                parent, row, "audio_peak_hold", self.audio_peak_hold,
-                "audio_peak_fall", self.audio_peak_fall)
+        # Two numbers per row keeps the window inside a 1280x800 desktop: the
+        # band-smoothing pair only matters for `spectrum`, the peak pair only
+        # for `gradient`/`solid`, so one row is always greyed.
+        self.audio_attack_entry, self.audio_fall_entry, \
+            self.audio_peak_hold_entry, self.audio_peak_fall_entry = \
+            self._entry_grid(
+                parent, row, (
+                    (("spectrum_attack", self.audio_attack),
+                     ("spectrum_release", self.audio_fall)),
+                    (("audio_peak_hold", self.audio_peak_hold),
+                     ("audio_peak_fall", self.audio_peak_fall)),
+                ))
         row += 1
         self.beat_flash_check = self._check(
             parent, row, "beat_flash", self.beat_enabled,
@@ -675,25 +675,30 @@ class Manager(tk.Tk):
         entry.grid(row=row, column=column, sticky="ew", pady=4)
         return entry
 
-    def _entry_pairs(self, parent, row, key_a, variable_a, key_b, variable_b):
-        """Two compact label+entry pairs on one row.
+    def _entry_grid(self, parent, row, rows):
+        """Lay out label+entry pairs as one aligned table.
 
-        Keeps the tab the same height as before: the spectrum pair is only
-        used by ``spectrum`` and the peak pair only by ``gradient``/``solid``,
-        so one pair is always greyed next to the other.
+        Two audio settings share each row, so both rows live in a single grid:
+        the label and entry columns get the same width on every row, and the
+        stretch entry keeps the right edge flush with the single-value rows.
         """
         frame = ttk.Frame(parent)
-        frame.grid(row=row, column=0, columnspan=3, sticky="w", pady=0)
+        frame.grid(row=row, column=0, columnspan=3, sticky="ew")
         entries = []
-        for index, (key, variable) in enumerate(
-                ((key_a, variable_a), (key_b, variable_b))):
-            self._add_text_widget(key, ttk.Label(frame)).grid(
-                row=0, column=index * 2, sticky="w",
-                padx=(0 if index == 0 else 16, 4), pady=4)
-            entry = ttk.Entry(frame, textvariable=variable, width=9)
-            entry.grid(row=0, column=index * 2 + 1, sticky="w", pady=4)
-            entries.append(entry)
-        return entries[0], entries[1]
+        for line, pairs in enumerate(rows):
+            for index, (key, variable) in enumerate(pairs):
+                column = index * 2
+                self._add_text_widget(key, ttk.Label(frame)).grid(
+                    row=line, column=column, sticky="w",
+                    padx=(0 if index == 0 else 20, 6), pady=4)
+                entry = ttk.Entry(frame, textvariable=variable, width=9)
+                entry.grid(row=line, column=column + 1, sticky="ew", pady=4)
+                entries.append(entry)
+        for column in (0, 2):
+            frame.columnconfigure(column, uniform="pair_label")
+        for column in (1, 3):
+            frame.columnconfigure(column, weight=1, uniform="pair_entry")
+        return tuple(entries)
 
     def _duration_entry(self, parent, row, label, variable):
         self._add_text_widget(label, ttk.Label(parent)).grid(

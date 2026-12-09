@@ -779,8 +779,8 @@ duplicate Valve LED devices.
 
 ### Desktop configuration manager
 
-Open **SteamOS WLED Settings** from the desktop application menu. The
-manager has three tabs:
+Open **SteamOS WLED Settings** from the desktop application menu, or run
+`steamos-wled-manager` from a terminal. The manager has three tabs:
 
 - **Output** — output mode, WLED host/port (with **Detect**, which runs
   the same saved-host → mDNS → local-scan discovery as the installer),
@@ -793,6 +793,10 @@ manager has three tabs:
   temperature indicator width, VU mode/direction, the hold time after
   silence, spectrum palette/auto gain/rise/fall, the gradient/solid peak
   marker (hold and fall time), and beat detection.
+
+| Output | Event effects | Temperature / Audio |
+| --- | --- | --- |
+| ![Output tab: WLED host, port, LED count and USB settings](docs/images/manager-output-en.png) | ![Event effects tab: overlay policy, durations and test buttons](docs/images/manager-events-en.png) | ![Temperature and audio tab: thresholds, VU mode and the audio knobs](docs/images/manager-audio-en.png) |
 
 Audio controls apply to the running service **as soon as they change**,
 without saving: the manager debounces edits for 250 ms and sends a

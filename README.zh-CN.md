@@ -626,7 +626,8 @@ sudo ./install.sh --no-prompt --discover-wled --num-leds 64
 
 ### 桌面配置工具
 
-从桌面应用程序菜单打开 **SteamOS WLED Settings**。管理器分为三个标签页：
+从桌面应用程序菜单打开 **SteamOS WLED Settings**，或在终端运行
+`steamos-wled-manager`。管理器分为三个标签页：
 
 - **输出**：输出方式、WLED 地址/端口（**自动检测**会执行与安装器相同的
   “已有地址 → mDNS → 本地扫描”流程）、物理 LED 数量、USB 设备/波特率/协议。
@@ -635,6 +636,10 @@ sudo ./install.sh --no-prompt --discover-wled --num-leds 64
 - **温度 / 音频**：两个状态层、阈值、温度指示灯珠数、VU 模式/方向、静音后
   的保持时间、频谱配色/自动增益/频段平滑、渐变/单色的峰值点（保持与回落
   时间），以及节拍检测。
+
+| 输出 | 事件灯效 | 温度 / 音频 |
+| --- | --- | --- |
+| ![输出页：WLED 地址、端口、灯珠数量与 USB 串口设置](docs/images/manager-output-zh.png) | ![事件灯效页：叠加策略、各事件时长与测试按钮](docs/images/manager-events-zh.png) | ![温度 / 音频页：阈值、VU 模式与音频参数](docs/images/manager-audio-zh.png) |
 
 音频类选项**改动即生效**，无需保存：管理器在 250 ms 防抖后，通过桥接程序的
 事件套接字发送一行 `config …`，因此可以边放音乐边试配色、试节拍灵敏度。

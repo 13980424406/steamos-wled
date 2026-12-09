@@ -183,6 +183,23 @@ class PreviewPollTests(unittest.TestCase):
     def _state(self, widget):
         return str(widget.cget("state"))
 
+    def test_the_two_number_rows_share_one_aligned_grid(self):
+        window = self.window
+        window.notebook.select(window.levels_tab)
+        window.update()
+        attack = window.audio_attack_entry
+        release = window.audio_fall_entry
+        hold = window.audio_peak_hold_entry
+        fall = window.audio_peak_fall_entry
+        # Both rows keep the same label/entry columns ...
+        self.assertEqual(attack.winfo_x(), hold.winfo_x())
+        self.assertEqual(release.winfo_x(), fall.winfo_x())
+        self.assertLess(attack.winfo_x(), release.winfo_x())
+        # ... and the last entry ends where the single-value rows end.
+        single = window.beat_sensitivity_entry
+        self.assertEqual(fall.winfo_rootx() + fall.winfo_width(),
+                         single.winfo_rootx() + single.winfo_width())
+
     def test_greying_follows_the_selected_mode(self):
         from manager.i18n import translate
 
