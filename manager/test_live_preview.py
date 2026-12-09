@@ -180,29 +180,74 @@ class PreviewPollTests(unittest.TestCase):
         self.assertIsNone(self.window._preview_job)
         self.assertTrue(sock.closed)
 
+    def _state(self, widget):
+        return str(widget.cget("state"))
+
+    def test_greying_follows_the_selected_mode(self):
+        from manager.i18n import translate
+
+        window = self.window
+        window.audio_mode.set(translate(window.language, "audio_gradient"))
+        window._audio_mode_changed()
+        self.assertEqual(self._state(window.audio_peak_hold_entry), "normal")
+        self.assertEqual(self._state(window.audio_peak_fall_entry), "normal")
+        self.assertEqual(self._state(window.audio_attack_entry), "disabled")
+        self.assertEqual(self._state(window.audio_agc_combo), "disabled")
+
+        window.audio_mode.set(translate(window.language, "audio_spectrum"))
+        window._audio_mode_changed()
+        self.assertEqual(self._state(window.audio_peak_hold_entry), "disabled")
+        self.assertEqual(self._state(window.audio_peak_fall_entry), "disabled")
+        self.assertEqual(self._state(window.audio_attack_entry), "normal")
+        self.assertEqual(self._state(window.audio_agc_combo), "readonly")
+
+    def test_greying_follows_the_beat_flash_switch(self):
+        from manager.i18n import translate
+
+        window = self.window
+        window.audio_mode.set(translate(window.language, "audio_gradient"))
+        window.beat_enabled.set(True)
+        window._beat_flash_toggled()
+        self.assertEqual(self._state(window.beat_sensitivity_entry), "normal")
+        window.beat_enabled.set(False)
+        window._beat_flash_toggled()
+        self.assertEqual(self._state(window.beat_sensitivity_entry),
+                         "disabled")
+        # The switch itself stays usable.
+        self.assertEqual(self._state(window.beat_flash_check), "normal")
+
 
 class AudioControlStateTests(unittest.TestCase):
     """Greyed-out controls must match what the renderer actually reads."""
 
-    def test_gradient_and_solid_use_direction_but_not_spectrum_knobs(self):
+    def test_gradient_and_solid_use_direction_and_the_peak_knobs(self):
         for mode in ("gradient", "solid"):
             with self.subTest(mode=mode):
                 states = audio_control_states(mode)
                 self.assertTrue(states["audio_direction"])
                 self.assertTrue(states["beat_flash"])
+                self.assertTrue(states["audio_peak_hold"])
+                self.assertTrue(states["audio_peak_fall"])
                 for key in ("audio_palette", "spectrum_agc",
                             "spectrum_attack", "spectrum_release"):
                     self.assertFalse(states[key], key)
 
-    def test_pulse_has_no_direction(self):
+    def test_pulse_has_no_direction_and_no_peak(self):
         states = audio_control_states("pulse")
         self.assertFalse(states["audio_direction"])
         self.assertTrue(states["beat_flash"])
         self.assertFalse(states["audio_palette"])
+        self.assertFalse(states["audio_peak_hold"])
+        self.assertFalse(states["audio_peak_fall"])
 
-    def test_spectrum_enables_every_knob(self):
+    def test_spectrum_enables_its_own_knobs_only(self):
         states = audio_control_states("spectrum")
-        self.assertTrue(all(states.values()), states)
+        for key in ("audio_direction", "audio_palette", "spectrum_agc",
+                    "spectrum_attack", "spectrum_release", "beat_flash"):
+            self.assertTrue(states[key], key)
+        # No peak marker is drawn in spectrum mode.
+        self.assertFalse(states["audio_peak_hold"])
+        self.assertFalse(states["audio_peak_fall"])
 
     def test_bass_only_keeps_the_hold_time_and_direction(self):
         states = audio_control_states("bass")
@@ -213,6 +258,21 @@ class AudioControlStateTests(unittest.TestCase):
         self.assertFalse(states["beat_flash"])
         self.assertFalse(states["beat_sensitivity"])
         self.assertFalse(states["audio_palette"])
+        self.assertFalse(states["audio_peak_hold"])
+
+    def test_beat_sensitivity_follows_the_flash_switch(self):
+        for mode in ("gradient", "solid", "pulse", "spectrum"):
+            with self.subTest(mode=mode):
+                self.assertTrue(
+                    audio_control_states(mode, beat_flash=True)
+                    ["beat_sensitivity"])
+                self.assertFalse(
+                    audio_control_states(mode, beat_flash=False)
+                    ["beat_sensitivity"])
+                # The switch itself stays usable in those modes.
+                self.assertTrue(
+                    audio_control_states(mode, beat_flash=False)
+                    ["beat_flash"])
 
     def test_hold_time_always_applies(self):
         for mode in ("gradient", "solid", "pulse", "spectrum", "bass"):

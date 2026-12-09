@@ -54,8 +54,8 @@ from steamos_wled_bridge import (
     read_coalesced_frames,
     read_frame,
     remap_rgb,
+    RoutedSender,
     load_config,
-    wled_led_count_from_info,
     OverlayTicker,
     BreathRenderer,
     PatrolRenderer,
@@ -219,7 +219,7 @@ class TestRemapRgb(unittest.TestCase):
 
 
 class TestWledTransport(unittest.TestCase):
-    """Frames have to switch off the LEDs our own count does not cover."""
+    """The sender must not depend on anything the device reports."""
 
     class FakeSocket(object):
         def __init__(self):
@@ -237,44 +237,43 @@ class TestWledTransport(unittest.TestCase):
         sender.sock = self.FakeSocket()
         return sender
 
-    def test_frame_is_sent_unchanged_without_a_known_length(self):
+    def test_frame_is_sent_unchanged(self):
         sender = self.sender()
         sender.send_rgb([(1, 2, 3)] * 4)
         packet = sender.sock.sent[0]
+        self.assertEqual(packet[0], WLEDSender.PROTOCOL_DNRGB)
         self.assertEqual(len(packet), 4 + 4 * 3)
 
-    def test_tail_beyond_our_count_is_turned_off(self):
-        sender = self.sender(strip_length=6)
-        sender.send_rgb([(1, 2, 3)] * 4)
-        packet = sender.sock.sent[0]
-        self.assertEqual(packet[0], WLEDSender.PROTOCOL_DNRGB)
-        self.assertEqual(len(packet), 4 + 6 * 3)
-        self.assertEqual(packet[4 + 4 * 3:], b"\x00\x00\x00" * 2)
 
-    def test_a_longer_known_length_still_works(self):
-        sender = self.sender(strip_length=2)
-        sender.send_rgb([(9, 9, 9)] * 4)
-        self.assertEqual(len(sender.sock.sent[0]), 4 + 4 * 3)
+class TestFrameLengthIsExplicit(unittest.TestCase):
+    """Pixels a frame leaves out would keep the device's old colour."""
 
-    def test_info_payload_yields_the_led_count(self):
-        self.assertEqual(
-            wled_led_count_from_info({"leds": {"count": 34}}), 34)
-        self.assertIsNone(wled_led_count_from_info({"leds": {}}))
-        self.assertIsNone(wled_led_count_from_info({"leds": {"count": 0}}))
-        self.assertIsNone(wled_led_count_from_info({}))
+    class FakeFanout(object):
+        def __init__(self):
+            self.frames = []
 
-    def test_length_is_probed_once_on_the_first_frame(self):
-        calls = []
+        def send_pixels(self, pixels):
+            self.frames.append(list(pixels))
 
-        def probe():
-            calls.append(1)
-            return 6
+    def make_sender(self, leds):
+        fanout = self.FakeFanout()
+        return RoutedSender(fanout, leds), fanout
 
-        sender = self.sender(length_probe=probe)
-        sender.send_rgb([(1, 2, 3)] * 4)
-        sender.send_rgb([(1, 2, 3)] * 4)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(len(sender.sock.sent[0]), 4 + 6 * 3)
+    def test_short_frame_is_filled_with_black(self):
+        sender, fanout = self.make_sender(4)
+        sender.send_output([(9, 9, 9)])
+        self.assertEqual(fanout.frames[-1],
+                         [(9, 9, 9), (0, 0, 0), (0, 0, 0), (0, 0, 0)])
+
+    def test_long_frame_is_truncated(self):
+        sender, fanout = self.make_sender(2)
+        sender.send_output([(1, 1, 1), (2, 2, 2), (3, 3, 3)])
+        self.assertEqual(fanout.frames[-1], [(1, 1, 1), (2, 2, 2)])
+
+    def test_steam_frames_are_always_the_full_length(self):
+        sender, fanout = self.make_sender(50)
+        sender.send_rgb([(5, 5, 5)] * 17)
+        self.assertEqual(len(fanout.frames[-1]), 50)
 
 
 def kernel_default_header(**overrides):

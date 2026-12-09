@@ -514,6 +514,28 @@ class TestBeatDetection(unittest.TestCase):
         self.assertLess(monitor.peak, hit - 0.1)
         self.assertGreater(monitor.peak, 0.6)
 
+    def test_peak_hold_and_fall_come_from_the_settings(self):
+        def peak_after(fall_seconds, hold_seconds=0.0):
+            clock = [0.0]
+            monitor = AudioMonitor(FakeOverlays(), detect=lambda: None,
+                                   peak_hold=hold_seconds,
+                                   peak_fall=fall_seconds,
+                                   clock=lambda: clock[0])
+            clock[0] = 0.0
+            monitor._process(self.bass(28000, frequency=120.0))
+            clock[0] = 1.0
+            for _ in range(50):            # 1 s of silence
+                monitor._process(self.quiet())
+            return monitor.peak
+
+        slow = peak_after(10.0)
+        fast = peak_after(0.5)
+        self.assertGreater(slow, 0.8)
+        self.assertLess(fast, 0.2)
+        # A longer hold keeps the peak at the hit for that long.
+        held = peak_after(10.0, hold_seconds=2.0)
+        self.assertGreater(held, 0.95)
+
     def test_bass_gate_is_dark_in_silence(self):
         monitor = AudioMonitor(FakeOverlays(), spectrum=True,
                                detect=lambda: None)

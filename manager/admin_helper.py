@@ -114,6 +114,8 @@ def validate_settings(settings, language="zh"):
         spectrum_attack = float(settings.get("spectrum_attack", 0.7))
         spectrum_release = float(settings.get("spectrum_release", 0.25))
         beat_sensitivity = float(settings.get("beat_sensitivity", 1.35))
+        audio_peak_hold = float(settings.get("audio_peak_hold", 0.35))
+        audio_peak_fall = float(settings.get("audio_peak_fall", 3.0))
     except (TypeError, ValueError) as exc:
         raise ValueError(
             translate(language, "overlay_numeric_invalid")
@@ -134,6 +136,10 @@ def validate_settings(settings, language="zh"):
         raise ValueError(translate(language, "audio_release_range"))
     if not 1.05 <= beat_sensitivity <= 3.0:
         raise ValueError(translate(language, "beat_sensitivity_range"))
+    if not 0.0 <= audio_peak_hold <= 10.0:
+        raise ValueError(translate(language, "audio_peak_hold_range"))
+    if not 0.05 <= audio_peak_fall <= 30.0:
+        raise ValueError(translate(language, "audio_peak_fall_range"))
 
     audio_mode = str(settings.get("audio_mode", "gradient")).strip().lower()
     if audio_mode not in VALID_AUDIO_MODES:
@@ -181,6 +187,8 @@ def validate_settings(settings, language="zh"):
         "spectrum_attack": spectrum_attack,
         "spectrum_release": spectrum_release,
         "beat_sensitivity": beat_sensitivity,
+        "audio_peak_hold": audio_peak_hold,
+        "audio_peak_fall": audio_peak_fall,
     }
     result.update(overlay_flags)
     return result
@@ -340,6 +348,8 @@ def _config_bytes(settings, original):
         "spectrum_release": "%g" % settings["spectrum_release"],
         "beat_flash": _flag(settings["beat_flash"]),
         "beat_sensitivity": "%g" % settings["beat_sensitivity"],
+    "audio_peak_hold": "%g" % settings["audio_peak_hold"],
+    "audio_peak_fall": "%g" % settings["audio_peak_fall"],
     }
     for key, value in values.items():
         config.set(section, key, value)
@@ -580,6 +590,8 @@ def main(argv=None):
     apply_parser.add_argument("--spectrum-release", default="0.25")
     apply_parser.add_argument("--beat-flash", choices=("on", "off"))
     apply_parser.add_argument("--beat-sensitivity", default="1.35")
+    apply_parser.add_argument("--audio-peak-hold", default="0.35")
+    apply_parser.add_argument("--audio-peak-fall", default="3.0")
 
     uninstall_parser = subparsers.add_parser("uninstall")
     uninstall_parser.add_argument("--remove-config", action="store_true")

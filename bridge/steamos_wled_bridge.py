@@ -152,6 +152,8 @@ OVERLAY_DEFAULTS = {
     "audio_bass_adapt": "5.0",
     "audio_bass_release": "0.12",
     "audio_noise_guard": "1.0",
+    "audio_peak_hold": "0.35",
+    "audio_peak_fall": "3.0",
 }
 
 # Wiring for the event sources; kept separate from the layer settings
@@ -281,26 +283,39 @@ class RoutedSender:
         """A frame written by Steam: becomes the base, then compose."""
         pixels = remap_rgb(rgb, self.output_leds)
         if self.overlays is None:
-            self.fanout.send_pixels(pixels)
+            self.fanout.send_pixels(self._padded(pixels))
             return
         self.overlays.set_base(pixels)
         frame = self.overlays.compose()
         if frame is not None:
-            self.fanout.send_pixels(frame)
+            self.fanout.send_pixels(self._padded(frame))
 
     def send_rendered(self, rgb):
         """A frame produced by an effect renderer: compose only."""
         pixels = remap_rgb(rgb, self.output_leds)
         if self.overlays is None:
-            self.fanout.send_pixels(pixels)
+            self.fanout.send_pixels(self._padded(pixels))
             return
         frame = self.overlays.compose(fallback=pixels)
         if frame is not None:
-            self.fanout.send_pixels(frame)
+            self.fanout.send_pixels(self._padded(frame))
 
     def send_output(self, pixels):
         """Send already-composed output pixels without touching the base."""
-        self.fanout.send_pixels(pixels)
+        self.fanout.send_pixels(self._padded(pixels))
+
+    def _padded(self, pixels):
+        """Exactly ``output_leds`` pixels; a short frame is filled black.
+
+        An LED a frame does not mention keeps whatever the device had on
+        it, which is exactly what "an LED that should be black lit up on
+        its own" looks like. The count comes from ``num_leds`` alone —
+        nothing is queried from the device.
+        """
+        pixels = list(pixels or ())
+        if len(pixels) >= self.output_leds:
+            return pixels[:self.output_leds]
+        return pixels + [(0, 0, 0)] * (self.output_leds - len(pixels))
 
     def close(self):
         self.fanout.close()
@@ -408,39 +423,12 @@ class WLEDSender:
     DEFAULT_PORT = 21324
     MAX_LEDS_PER_PACKET = 489
 
-    def __init__(self, host: str, port: int = DEFAULT_PORT,
-                 strip_length: int = 0, length_probe=None):
+    def __init__(self, host: str, port: int = DEFAULT_PORT):
         self.addr = (host, port)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        # WLED keeps whatever its own effect left on LEDs our packets do
-        # not cover: with `num_leds` smaller than the real strip, the tail
-        # lights up at random with the effect's animation while the rest of
-        # the strip shows our frame. Padding the frame with black up to the
-        # length WLED reports switches those LEDs off explicitly. The count
-        # is asked for once, on the first frame, so start-up never waits on
-        # the network.
-        self.strip_length = strip_length
-        self._length_probe = length_probe
-        self._length_known = bool(strip_length) or length_probe is None
-
-    def _refresh_length(self):
-        if self._length_known:
-            return
-        self._length_known = True
-        try:
-            self.strip_length = self._length_probe() or 0
-        except Exception:
-            self.strip_length = 0
-        if self.strip_length:
-            log.info("WLED reports %d LEDs; the tail will be kept dark",
-                     self.strip_length)
 
     def send_rgb(self, rgb: list, start: int = 0):
         """rgb: list of (r, g, b) tuples."""
-        self._refresh_length()
-        rgb = list(rgb)
-        if self.strip_length and len(rgb) < self.strip_length:
-            rgb.extend([(0, 0, 0)] * (self.strip_length - len(rgb)))
         for offset in range(0, len(rgb), self.MAX_LEDS_PER_PACKET):
             chunk = rgb[offset:offset + self.MAX_LEDS_PER_PACKET]
             idx = start + offset
@@ -461,39 +449,6 @@ class WLEDSender:
 
     def close(self):
         self.sock.close()
-
-
-def wled_led_count_from_info(info):
-    """LED count from a WLED ``/json/info`` payload, or None."""
-    try:
-        count = int(info["leds"]["count"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    return count if 0 < count <= 4096 else None
-
-
-def query_wled_led_count(host, port=WLEDSender.DEFAULT_PORT, timeout=1.5):
-    """Ask the WLED device how many LEDs it drives.
-
-    Used to pad frames with black: LEDs the strip has but ``num_leds`` does
-    not cover keep showing WLED's own effect, which looks like random LEDs
-    lighting up while everything else shows our frame. Any failure just
-    means "unknown" and no padding.
-    """
-    import urllib.request
-
-    url = "http://%s:%d/json/info" % (host, port)
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
-            payload = response.read()
-    except Exception:
-        return None
-    try:
-        import json
-        return wled_led_count_from_info(json.loads(payload.decode(
-            "utf-8", "replace")))
-    except ValueError:
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1007,10 +962,7 @@ def build_outputs(output_mode: str, wled_host: str, wled_port: int,
     outputs = []
     if output_mode in ("wled", "both"):
         if wled_host:
-            output = build("wled", lambda: WLEDSender(
-                wled_host, wled_port,
-                length_probe=lambda: query_wled_led_count(
-                    wled_host, wled_port)))
+            output = build("wled", lambda: WLEDSender(wled_host, wled_port))
             if output is not None:
                 outputs.append(("wled", output))
         elif tolerant:
@@ -1070,6 +1022,8 @@ class AudioRuntime(object):
             bass_adapt=config.audio_bass_adapt,
             bass_release=config.audio_bass_release,
             noise_guard=config.audio_noise_guard,
+            peak_hold=config.audio_peak_hold,
+            peak_fall=config.audio_peak_fall,
         )
 
     def _start_monitor(self):

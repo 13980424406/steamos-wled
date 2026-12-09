@@ -435,11 +435,12 @@ own, much louder, volume setting. `audio_bass_threshold` is therefore a
 brightness"), not an absolute level.
 
 `gradient` and `solid` also keep a **peak marker**: one LED at the
-highest recent level, holding the hit for 0.35 s and then gliding back
-down the bar over about 3 s *while fading*. It is drawn only while the
-bar itself is lit, so a black strip never gets a lone pixel crawling
-through it, and it follows the bar's orientation — falling towards the
-origin for `audio_direction = rtl`, mirrored on *both* sides for `center`.
+highest recent level, holding the hit for `audio_peak_hold` seconds
+(default 0.35) and then gliding back down the bar over `audio_peak_fall`
+seconds (default 3) *while fading*. It is drawn only while the bar itself
+is lit, so a black strip never gets a lone pixel crawling through it, and
+it follows the bar's orientation — falling towards the origin for
+`audio_direction = rtl`, mirrored on *both* sides for `center`.
 
 **The two entries in the system volume mixer.** Capture is an ordinary
 PipeWire stream, so it shows up next to the browser or the game:
@@ -524,7 +525,7 @@ reactive usermod exposes:
 | --- | --- |
 | `spectrum_gain`, `spectrum_gamma` | Sensitivity and response curve |
 | `spectrum_agc` (`off`/`normal`/`vivid`/`lazy`) | Automatic gain control: each band is divided by its own slowly decaying peak, so quiet music still fills the strip |
-| `spectrum_attack`, `spectrum_release` | Rise fast, fall slow (0.05–1, higher = snappier) |
+| `spectrum_attack`, `spectrum_release` | Per-band smoothing of the spectrum bars: how fast a band follows a rise and a fall (0.05–1, higher = snappier) |
 | `audio_palette` (`spectrum`/`hue`/`ratio`) | Colors: fixed gradient by pitch, one hue rotating with the bass (the liveliest), or one color mixed from bass/mid/treble energy |
 | `beat_flash`, `beat_sensitivity` | Short global brightness pulse on detected bass onsets (measured on the low end in the time domain) |
 | `audio_noise_guard` | Noise rejection for beats and the bass gate (1 = default, 0 = off) |
@@ -629,7 +630,7 @@ settings are wrong for the music. Three things matter:
    | Bass mode holds too long | lower `audio_bass_adapt` (3–4 s) |
    | Bass mode glow too long | lower `audio_bass_release` (0.1–0.15 s) |
    | Bass mode not sensitive enough | lower `audio_bass_threshold` (0.2–0.25) |
-   | Random LEDs light up, live strip is clean | `num_leds` is below the real strip length: set the true count (WLED's own effect runs on the rest; the bridge pads that tail black) |
+   | Random LEDs light up, live strip is clean | the LED is not in the frame we send: `num_leds` must equal the real strip length (nothing is queried; the frame is exactly `num_leds` long) |
 
    Beats are detected on the *first three bands* (≈40–90 Hz) and on the
    *rise* of their energy, not on the absolute level: a kick that lands on
@@ -697,14 +698,12 @@ environment before prompting for settings:
 `--num-leds` is the physical output strip length. Steam always sees 17 logical
 Valve LEDs; the bridge remaps those 17 source LEDs to the configured count.
 
-**Set it to the real strip length.** WLED keeps whatever its own effect left
-on LEDs that no frame covers, so with a count smaller than the strip the
-tail animates on its own — LEDs light up in random places and sizes while
-the rest shows your frame, and with `audio_direction = center` the stray
-pixels break the symmetry. At startup the bridge asks WLED
-(`/json/info`) how many LEDs it drives and pads every frame with black up
-to that length, so the tail is switched off explicitly; the desktop
-manager's live strip is unaffected because it shows the bridge's frame.
+**Set it to the real strip length.** That count is the only length the bridge
+knows, and every frame it sends is exactly that long: pixels a frame does not
+mention would keep whatever the device had on them, which looks like LEDs
+that should be dark lighting up on their own (with `audio_direction =
+center` the strays break the symmetry too). Nothing is queried from the
+device, so a frame is never shorter than `num_leds`.
 
 ### Kernel updates and Secure Boot
 
@@ -792,7 +791,8 @@ manager has three tabs:
   notification or an achievement on the strip.
 - **Temperature / Audio** — the two level layers, their thresholds, the
   temperature indicator width, VU mode/direction, the hold time after
-  silence, spectrum palette/auto gain/rise/fall, and beat detection.
+  silence, spectrum palette/auto gain/rise/fall, the gradient/solid peak
+  marker (hold and fall time), and beat detection.
 
 Audio controls apply to the running service **as soon as they change**,
 without saving: the manager debounces edits for 250 ms and sends a
@@ -812,15 +812,17 @@ polling; a stopped service simply leaves the widget dark. Next to it the
 window shows the analysed **input level in dBFS** — the fastest way to see
 a capture stream that the system mixer has faded down.
 
-| VU mode | Direction | Palette / auto gain / rise / fall | Beat flash |
-| --- | --- | --- | --- |
-| Gradient, Solid | yes | no | yes |
-| Pulse | no (whole bar) | no | yes |
-| Spectrum | yes | yes | yes |
-| Subwoofer (bass) | yes — the bar fills from one end | no | no — the gate *is* the pulse |
+| VU mode | Direction | Palette / auto gain / band smoothing | Peak hold / fall | Beat flash |
+| --- | --- | --- | --- | --- |
+| Gradient, Solid | yes | no | yes | yes |
+| Pulse | no (whole bar) | no | no | yes |
+| Spectrum | yes | yes | no | yes |
+| Subwoofer (bass) | yes — the bar fills from one end | no | no | no — the gate *is* the pulse |
 
-The hold time after silence applies to every mode: it decides when the
-strip is handed back to Steam. The same path is available from a terminal:
+Beat *sensitivity* follows the flash switch: it is greyed out when the
+flash is off, because nothing reads it then. The hold time after silence
+applies to every mode: it decides when the strip is handed back to Steam.
+The same path is available from a terminal:
 
 ```sh
 python3 tools/led_event.py config audio_mode=spectrum beat_sensitivity=1.6

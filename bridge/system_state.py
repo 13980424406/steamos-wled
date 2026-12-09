@@ -71,7 +71,7 @@ LEVEL_RELEASE = 0.28
 # 17 LEDs in a third of a second and read as a single stray pixel rather
 # than a peak that is falling back.
 LEVEL_PEAK_HOLD = 0.35
-LEVEL_PEAK_FALL = 0.0067
+LEVEL_PEAK_FALL_SECONDS = 3.0
 
 # Beat detection looks for a *rise* in the low end (an onset), measured on
 # the linear time-domain level: the dB-mapped spectrum saturates on any
@@ -701,7 +701,8 @@ class AudioMonitor(object):
                  beat_flash=True, beat_sensitivity=1.35,
                  floor_db=AUDIO_FLOOR_DB, ceiling_db=AUDIO_CEILING_DB,
                  bass_threshold=0.25, bass_adapt=5.0, bass_release=0.12,
-                 noise_guard=1.0, clock=None):
+                 noise_guard=1.0, peak_hold=LEVEL_PEAK_HOLD,
+                 peak_fall=LEVEL_PEAK_FALL_SECONDS, clock=None):
         self.overlays = overlays
         self.retry_interval = retry_interval
         self.command = command or _audio_command()
@@ -721,6 +722,8 @@ class AudioMonitor(object):
         self.bass_adapt = max(bass_adapt, 0.0)
         self.bass_release = max(bass_release, 0.02)
         self.noise_guard = _clamp(noise_guard, 0.0, 1.0)
+        self.peak_hold = max(0.0, float(peak_hold))
+        self.peak_fall = max(0.05, float(peak_fall))
         # Up to this many chunks of unprocessed audio are kept; anything
         # older is dropped rather than replayed in a burst.
         self.max_backlog_chunks = 5
@@ -749,6 +752,7 @@ class AudioMonitor(object):
         self.level = 0.0
         self.peak = 0.0
         self._peak_hold = 0.0
+        self._peak_fall_step = AUDIO_CHUNK_SECONDS / self.peak_fall
         # dBFS of the last chunk, for the desktop tool: this is the number
         # that tells a quiet capture (mixer slider) from quiet music.
         self.input_db = None
@@ -923,9 +927,9 @@ class AudioMonitor(object):
             self.level += (immediate - self.level) * LEVEL_RELEASE
         if immediate > self.peak:
             self.peak = immediate
-            self._peak_hold = self._clock() + LEVEL_PEAK_HOLD
+            self._peak_hold = self._clock() + self.peak_hold
         elif self._clock() >= self._peak_hold:
-            self.peak = max(0.0, self.peak - LEVEL_PEAK_FALL)
+            self.peak = max(0.0, self.peak - self._peak_fall_step)
         analyser = self.analyser
         bands = analyser.update(samples) if analyser is not None else None
         bass_level, ratio = self._bass_level(samples)
@@ -1142,7 +1146,8 @@ class AudioMonitor(object):
                         release=None, beat_flash=None, beat_sensitivity=None,
                         floor_db=None, ceiling_db=None,
                         bass_threshold=None, bass_adapt=None,
-                        bass_release=None, noise_guard=None):
+                        bass_release=None, noise_guard=None,
+                        peak_hold=None, peak_fall=None):
         """Reconfigure the analysis without restarting the capture.
 
         The desktop manager pushes settings here as they are edited, so a
@@ -1164,6 +1169,11 @@ class AudioMonitor(object):
             self.bass_release = max(float(bass_release), 0.02)
         if noise_guard is not None:
             self.noise_guard = _clamp(float(noise_guard), 0.0, 1.0)
+        if peak_hold is not None:
+            self.peak_hold = max(float(peak_hold), 0.0)
+        if peak_fall is not None:
+            self.peak_fall = max(float(peak_fall), 0.05)
+            self._peak_fall_step = AUDIO_CHUNK_SECONDS / self.peak_fall
 
         if spectrum is None:
             spectrum = self.analyser is not None

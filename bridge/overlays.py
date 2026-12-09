@@ -69,7 +69,7 @@ AUDIO_RUNTIME_KEYS = (
     "beat_flash", "beat_sensitivity",
     "audio_level_floor", "audio_level_ceiling",
     "audio_bass_threshold", "audio_bass_adapt", "audio_bass_release",
-    "audio_noise_guard",
+    "audio_noise_guard", "audio_peak_hold", "audio_peak_fall",
 )
 AUDIO_CHOICE_KEYS = {
     "audio_mode": ("gradient", "solid", "pulse", "spectrum", "bass"),
@@ -82,7 +82,7 @@ AUDIO_NUMBER_KEYS = (
     "spectrum_attack", "spectrum_release", "beat_sensitivity",
     "audio_level_floor", "audio_level_ceiling",
     "audio_bass_threshold", "audio_bass_adapt", "audio_bass_release",
-    "audio_noise_guard",
+    "audio_noise_guard", "audio_peak_hold", "audio_peak_fall",
 )
 AUDIO_BOOLEAN_KEYS = ("audio_overlay", "beat_flash")
 AUDIO_COLOR_KEYS = ("audio_color_low", "audio_color_high",
@@ -109,6 +109,8 @@ AUDIO_ATTRIBUTES = {
     "audio_bass_threshold": "audio_bass_threshold",
     "audio_bass_adapt": "audio_bass_adapt",
     "audio_bass_release": "audio_bass_release",
+    "audio_peak_hold": "audio_peak_hold",
+    "audio_peak_fall": "audio_peak_fall",
     "audio_noise_guard": "audio_noise_guard",
 }
 _TRUE_WORDS = ("1", "true", "yes", "on")
@@ -653,6 +655,10 @@ class OverlayConfig(object):
         self.audio_bass_adapt = 5.0
         self.audio_bass_release = 0.12
         self.audio_noise_guard = 1.0
+        # Peak marker of gradient/solid: hold, then how long the dot
+        # takes to fall the whole bar.
+        self.audio_peak_hold = 0.35
+        self.audio_peak_fall = 3.0
 
         for key, value in values.items():
             if hasattr(self, key):
@@ -794,6 +800,10 @@ class OverlayConfig(object):
         config.audio_noise_guard = _to_float(
             mapping.get("audio_noise_guard"), config.audio_noise_guard,
             0.0, 1.0)
+        config.audio_peak_hold = _to_float(
+            mapping.get("audio_peak_hold"), config.audio_peak_hold, 0.0, 10.0)
+        config.audio_peak_fall = _to_float(
+            mapping.get("audio_peak_fall"), config.audio_peak_fall, 0.05, 30.0)
         return config
 
 
@@ -927,6 +937,8 @@ class OverlayManager(object):
             "audio_bass_adapt": self.config.audio_bass_adapt,
             "audio_bass_release": self.config.audio_bass_release,
             "audio_noise_guard": self.config.audio_noise_guard,
+            "audio_peak_hold": self.config.audio_peak_hold,
+            "audio_peak_fall": self.config.audio_peak_fall,
         }
         current.update(accepted)
         validated = OverlayConfig.from_mapping(current)

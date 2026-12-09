@@ -87,6 +87,8 @@ DEFAULTS = {
     "spectrum_agc": "normal",
     "spectrum_attack": "0.7",
     "spectrum_release": "0.25",
+    "audio_peak_hold": "0.35",
+    "audio_peak_fall": "3.0",
     "beat_flash": "true",
     "beat_sensitivity": "1.35",
 }
@@ -103,14 +105,18 @@ AUDIO_DIRECTION_CODES = ("ltr", "rtl", "center")
 #                laid out across the strip, and the bass bar fills from one
 #                end; only the pulsing bar is direction-less.
 #   palette/agc/attack/release - only the spectrum renderer reads them.
-#   beat flash - every mode except bass: there the gate itself is the pulse.
+#   peak hold/fall - only gradient/solid draw the peak marker.
+#   beat flash - every mode except bass: there the gate itself is the pulse;
+#                beat sensitivity feeds that same detector, so it follows
+#                the flash switch.
 NO_DIRECTION_MODES = ("pulse",)
 SPECTRUM_ONLY_KEYS = ("audio_palette", "spectrum_agc", "spectrum_attack",
                       "spectrum_release")
+PEAK_MODES = ("gradient", "solid")
 BEAT_MODE_EXCEPTIONS = ("bass",)
 
 
-def audio_control_states(mode):
+def audio_control_states(mode, beat_flash=True):
     """Return ``{control_key: enabled}`` for the audio settings of a mode.
 
     Pure function so it can be tested without a display; the manager only
@@ -119,6 +125,7 @@ def audio_control_states(mode):
     greying the whole tab out would look broken instead of helpful.
     """
     spectrum = mode == "spectrum"
+    beat = mode not in BEAT_MODE_EXCEPTIONS
     states = {
         "audio_overlay": True,
         "audio_mode": True,
@@ -126,8 +133,11 @@ def audio_control_states(mode):
         # it applies to every mode.
         "audio_release": True,
         "audio_direction": mode not in NO_DIRECTION_MODES,
-        "beat_flash": mode not in BEAT_MODE_EXCEPTIONS,
-        "beat_sensitivity": mode not in BEAT_MODE_EXCEPTIONS,
+        "beat_flash": beat,
+        # Sensitivity only matters while the flash is actually looked for.
+        "beat_sensitivity": beat and bool(beat_flash),
+        "audio_peak_hold": mode in PEAK_MODES,
+        "audio_peak_fall": mode in PEAK_MODES,
     }
     for key in SPECTRUM_ONLY_KEYS:
         states[key] = spectrum
@@ -144,6 +154,7 @@ EXTRA_SETTINGS = (
     "audio_overlay", "audio_mode", "audio_direction", "audio_release",
     "audio_palette",
     "spectrum_agc", "spectrum_attack", "spectrum_release",
+    "audio_peak_hold", "audio_peak_fall",
     "beat_flash", "beat_sensitivity",
 )
 
@@ -431,6 +442,8 @@ class Manager(tk.Tk):
         self._audio_agc_value = "normal"
         self.audio_attack = tk.StringVar()
         self.audio_fall = tk.StringVar()
+        self.audio_peak_hold = tk.StringVar()
+        self.audio_peak_fall = tk.StringVar()
         self.beat_enabled = tk.BooleanVar(value=True)
         self.beat_sensitivity = tk.StringVar()
 
@@ -619,22 +632,30 @@ class Manager(tk.Tk):
         self.audio_agc_combo.bind(
             "<<ComboboxSelected>>", self._audio_agc_changed)
         row += 1
-        self.audio_attack_entry = self._entry(
-            parent, row, "spectrum_attack", self.audio_attack)
+        # Two numeric pairs per row keeps the window inside a 1280x800
+        # desktop: the spectrum pair only matters for `spectrum`, the peak
+        # pair only for `gradient`/`solid`, so one pair is always greyed.
+        self.audio_attack_entry, self.spectrum_fall_pair = self._entry_pairs(
+            parent, row, "spectrum_attack", self.audio_attack,
+            "spectrum_release", self.audio_fall)
+        self.audio_fall_entry = self.spectrum_fall_pair
         row += 1
-        self.audio_fall_entry = self._entry(
-            parent, row, "spectrum_release", self.audio_fall)
+        self.audio_peak_hold_entry, self.audio_peak_fall_entry = \
+            self._entry_pairs(
+                parent, row, "audio_peak_hold", self.audio_peak_hold,
+                "audio_peak_fall", self.audio_peak_fall)
         row += 1
         self.beat_flash_check = self._check(
             parent, row, "beat_flash", self.beat_enabled,
             columnspan=3, pady=(10, 3))
-        self.beat_flash_check.configure(command=self._schedule_live_preview)
+        self.beat_flash_check.configure(command=self._beat_flash_toggled)
         row += 1
         self.beat_sensitivity_entry = self._entry(
             parent, row, "beat_sensitivity", self.beat_sensitivity)
         row += 1
         for variable in (self.audio_release, self.audio_attack,
-                         self.audio_fall, self.beat_sensitivity):
+                         self.audio_fall, self.beat_sensitivity,
+                         self.audio_peak_hold, self.audio_peak_fall):
             variable.trace_add("write", self._schedule_live_preview)
         self.live_status = tk.StringVar(value="")
         row += 1
@@ -653,6 +674,26 @@ class Manager(tk.Tk):
         entry = ttk.Entry(parent, textvariable=variable, width=28)
         entry.grid(row=row, column=column, sticky="ew", pady=4)
         return entry
+
+    def _entry_pairs(self, parent, row, key_a, variable_a, key_b, variable_b):
+        """Two compact label+entry pairs on one row.
+
+        Keeps the tab the same height as before: the spectrum pair is only
+        used by ``spectrum`` and the peak pair only by ``gradient``/``solid``,
+        so one pair is always greyed next to the other.
+        """
+        frame = ttk.Frame(parent)
+        frame.grid(row=row, column=0, columnspan=3, sticky="w", pady=0)
+        entries = []
+        for index, (key, variable) in enumerate(
+                ((key_a, variable_a), (key_b, variable_b))):
+            self._add_text_widget(key, ttk.Label(frame)).grid(
+                row=0, column=index * 2, sticky="w",
+                padx=(0 if index == 0 else 16, 4), pady=4)
+            entry = ttk.Entry(frame, textvariable=variable, width=9)
+            entry.grid(row=0, column=index * 2 + 1, sticky="w", pady=4)
+            entries.append(entry)
+        return entries[0], entries[1]
 
     def _duration_entry(self, parent, row, label, variable):
         self._add_text_widget(label, ttk.Label(parent)).grid(
@@ -722,6 +763,8 @@ class Manager(tk.Tk):
             "spectrum_agc": self.audio_agc_combo,
             "spectrum_attack": self.audio_attack_entry,
             "spectrum_release": self.audio_fall_entry,
+            "audio_peak_hold": self.audio_peak_hold_entry,
+            "audio_peak_fall": self.audio_peak_fall_entry,
             "beat_flash": self.beat_flash_check,
             "beat_sensitivity": self.beat_sensitivity_entry,
         }
@@ -733,7 +776,8 @@ class Manager(tk.Tk):
         the irrelevant ones are disabled instead of silently ignored.
         """
         widgets = self._audio_control_widgets()
-        states = audio_control_states(self._audio_mode_value)
+        states = audio_control_states(self._audio_mode_value,
+                                      self.beat_enabled.get())
         for key, widget in widgets.items():
             enabled = states.get(key, True)
             if isinstance(widget, ttk.Combobox):
@@ -756,6 +800,12 @@ class Manager(tk.Tk):
         self._schedule_live_preview()
 
     def _audio_overlay_toggled(self):
+        self._apply_audio_control_states()
+        self._schedule_live_preview()
+
+    def _beat_flash_toggled(self):
+        # Sensitivity is meaningless with the flash off, so the greying
+        # follows this switch as well as the VU mode.
         self._apply_audio_control_states()
         self._schedule_live_preview()
 
@@ -828,6 +878,10 @@ class Manager(tk.Tk):
             "beat_flash": "true" if self.beat_enabled.get() else "false",
             "beat_sensitivity": "%g" % _as_float(
                 self.beat_sensitivity.get(), 1.35),
+            "audio_peak_hold": "%g" % _as_float(
+                self.audio_peak_hold.get(), 0.35),
+            "audio_peak_fall": "%g" % _as_float(
+                self.audio_peak_fall.get(), 3.0),
         }
 
     def _schedule_live_preview(self, *_args):
@@ -1040,6 +1094,8 @@ class Manager(tk.Tk):
         )
         self.audio_attack.set(settings.get("spectrum_attack", "0.7"))
         self.audio_fall.set(settings.get("spectrum_release", "0.25"))
+        self.audio_peak_hold.set(settings.get("audio_peak_hold", "0.35"))
+        self.audio_peak_fall.set(settings.get("audio_peak_fall", "3.0"))
         self.beat_enabled.set(_as_bool(settings.get("beat_flash"), True))
         self.beat_sensitivity.set(settings.get("beat_sensitivity", "1.35"))
         self._apply_language()
@@ -1100,6 +1156,8 @@ class Manager(tk.Tk):
             "spectrum_agc": self._audio_agc_value,
             "spectrum_attack": self.audio_attack.get(),
             "spectrum_release": self.audio_fall.get(),
+            "audio_peak_hold": self.audio_peak_hold.get(),
+            "audio_peak_fall": self.audio_peak_fall.get(),
             "beat_flash": self.beat_enabled.get(),
             "beat_sensitivity": self.beat_sensitivity.get(),
         }
@@ -1310,6 +1368,10 @@ class Manager(tk.Tk):
             "on" if validated["beat_flash"] else "off",
             "--beat-sensitivity",
             "%g" % validated["beat_sensitivity"],
+            "--audio-peak-hold",
+            "%g" % validated["audio_peak_hold"],
+            "--audio-peak-fall",
+            "%g" % validated["audio_peak_fall"],
         ]
         if self.has_autostart:
             args.extend(
