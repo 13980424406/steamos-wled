@@ -116,6 +116,18 @@ def validate_settings(settings, language="zh"):
         beat_sensitivity = float(settings.get("beat_sensitivity", 1.35))
         audio_peak_hold = float(settings.get("audio_peak_hold", 0.35))
         audio_peak_fall = float(settings.get("audio_peak_fall", 3.0))
+        audio_threshold = float(settings.get("audio_threshold", 0.02))
+        audio_level_floor = float(settings.get("audio_level_floor", -46.0))
+        audio_level_ceiling = float(settings.get("audio_level_ceiling", -6.0))
+        audio_noise_guard = float(settings.get("audio_noise_guard", 1.0))
+        spectrum_gain = float(settings.get("spectrum_gain", 1.0))
+        spectrum_gamma = float(settings.get("spectrum_gamma", 0.8))
+        audio_bass_threshold = float(
+            settings.get("audio_bass_threshold", 0.25))
+        audio_bass_adapt = float(settings.get("audio_bass_adapt", 5.0))
+        audio_bass_release = float(settings.get("audio_bass_release", 0.12))
+        temp_hysteresis = float(settings.get("temp_hysteresis", 3.0))
+        temp_release = float(settings.get("temp_release", 2.0))
     except (TypeError, ValueError) as exc:
         raise ValueError(
             translate(language, "overlay_numeric_invalid")
@@ -140,6 +152,30 @@ def validate_settings(settings, language="zh"):
         raise ValueError(translate(language, "audio_peak_hold_range"))
     if not 0.05 <= audio_peak_fall <= 30.0:
         raise ValueError(translate(language, "audio_peak_fall_range"))
+    if not 0.0 <= audio_threshold <= 1.0:
+        raise ValueError(translate(language, "audio_threshold_range"))
+    if not 0.2 <= spectrum_gain <= 4.0:
+        raise ValueError(translate(language, "spectrum_gain_range"))
+    if not 0.2 <= spectrum_gamma <= 3.0:
+        raise ValueError(translate(language, "spectrum_gamma_range"))
+    if not -80.0 <= audio_level_floor <= -6.0:
+        raise ValueError(translate(language, "audio_level_floor_range"))
+    if not -24.0 <= audio_level_ceiling <= 0.0:
+        raise ValueError(translate(language, "audio_level_ceiling_range"))
+    if audio_level_ceiling <= audio_level_floor + 6.0:
+        raise ValueError(translate(language, "audio_level_ceiling_range"))
+    if not 0.0 <= audio_noise_guard <= 1.0:
+        raise ValueError(translate(language, "audio_noise_guard_range"))
+    if not 0.0 <= audio_bass_threshold <= 0.9:
+        raise ValueError(translate(language, "audio_bass_threshold_range"))
+    if not 0.0 <= audio_bass_adapt <= 60.0:
+        raise ValueError(translate(language, "audio_bass_adapt_range"))
+    if not 0.02 <= audio_bass_release <= 5.0:
+        raise ValueError(translate(language, "audio_bass_release_range"))
+    if not 0.0 <= temp_hysteresis <= 40.0:
+        raise ValueError(translate(language, "temp_hysteresis_range"))
+    if not 0.0 <= temp_release <= 60.0:
+        raise ValueError(translate(language, "temp_release_range"))
 
     audio_mode = str(settings.get("audio_mode", "gradient")).strip().lower()
     if audio_mode not in VALID_AUDIO_MODES:
@@ -189,6 +225,17 @@ def validate_settings(settings, language="zh"):
         "beat_sensitivity": beat_sensitivity,
         "audio_peak_hold": audio_peak_hold,
         "audio_peak_fall": audio_peak_fall,
+        "audio_threshold": audio_threshold,
+        "audio_level_floor": audio_level_floor,
+        "audio_level_ceiling": audio_level_ceiling,
+        "audio_noise_guard": audio_noise_guard,
+        "spectrum_gain": spectrum_gain,
+        "spectrum_gamma": spectrum_gamma,
+        "audio_bass_threshold": audio_bass_threshold,
+        "audio_bass_adapt": audio_bass_adapt,
+        "audio_bass_release": audio_bass_release,
+        "temp_hysteresis": temp_hysteresis,
+        "temp_release": temp_release,
     }
     result.update(overlay_flags)
     return result
@@ -348,8 +395,19 @@ def _config_bytes(settings, original):
         "spectrum_release": "%g" % settings["spectrum_release"],
         "beat_flash": _flag(settings["beat_flash"]),
         "beat_sensitivity": "%g" % settings["beat_sensitivity"],
-    "audio_peak_hold": "%g" % settings["audio_peak_hold"],
-    "audio_peak_fall": "%g" % settings["audio_peak_fall"],
+        "audio_peak_hold": "%g" % settings["audio_peak_hold"],
+        "audio_peak_fall": "%g" % settings["audio_peak_fall"],
+        "audio_threshold": "%g" % settings["audio_threshold"],
+        "audio_level_floor": "%g" % settings["audio_level_floor"],
+        "audio_level_ceiling": "%g" % settings["audio_level_ceiling"],
+        "audio_noise_guard": "%g" % settings["audio_noise_guard"],
+        "spectrum_gain": "%g" % settings["spectrum_gain"],
+        "spectrum_gamma": "%g" % settings["spectrum_gamma"],
+        "audio_bass_threshold": "%g" % settings["audio_bass_threshold"],
+        "audio_bass_adapt": "%g" % settings["audio_bass_adapt"],
+        "audio_bass_release": "%g" % settings["audio_bass_release"],
+        "temp_hysteresis": "%g" % settings["temp_hysteresis"],
+        "temp_release": "%g" % settings["temp_release"],
     }
     for key, value in values.items():
         config.set(section, key, value)
@@ -592,6 +650,17 @@ def main(argv=None):
     apply_parser.add_argument("--beat-sensitivity", default="1.35")
     apply_parser.add_argument("--audio-peak-hold", default="0.35")
     apply_parser.add_argument("--audio-peak-fall", default="3.0")
+    apply_parser.add_argument("--audio-threshold", default="0.02")
+    apply_parser.add_argument("--audio-level-floor", default="-46")
+    apply_parser.add_argument("--audio-level-ceiling", default="-6")
+    apply_parser.add_argument("--audio-noise-guard", default="1.0")
+    apply_parser.add_argument("--spectrum-gain", default="1.0")
+    apply_parser.add_argument("--spectrum-gamma", default="0.8")
+    apply_parser.add_argument("--audio-bass-threshold", default="0.25")
+    apply_parser.add_argument("--audio-bass-adapt", default="5.0")
+    apply_parser.add_argument("--audio-bass-release", default="0.12")
+    apply_parser.add_argument("--temp-hysteresis", default="3")
+    apply_parser.add_argument("--temp-release", default="2.0")
 
     uninstall_parser = subparsers.add_parser("uninstall")
     uninstall_parser.add_argument("--remove-config", action="store_true")

@@ -44,16 +44,19 @@ from steamos_wled_bridge import (
     EFFECT_MANUAL,
     GAMMA,
     HDR_FMT,
+    MAX_OUTPUT_LEDS,
     FrameStats,
     AudioRuntime,
     WLEDSender,
     apply_gamma,
     build_outputs,
+    check_geometry,
     dial_response,
     linear_from_delay,
     read_coalesced_frames,
     read_frame,
     remap_rgb,
+    SRC_NUM_LEDS,
     RoutedSender,
     load_config,
     OverlayTicker,
@@ -64,6 +67,8 @@ from steamos_wled_bridge import (
 from overlays import OverlayConfig, OverlayManager
 
 
+@unittest.skipIf(os.name == "nt",
+                 "select() cannot poll a pipe on Windows")
 class TestReadCoalescedFrames(unittest.TestCase):
     def test_returns_all_frames_in_burst_for_stats_and_final_frame(self):
         read_fd, write_fd = os.pipe()
@@ -88,6 +93,24 @@ class TestReadCoalescedFrames(unittest.TestCase):
         self.assertEqual(frames[0][0][1], red)
         self.assertEqual(frames[-1][0][1], green)
         self.assertLess(frames[0][1], frames[-1][1])
+
+
+class GeometryTests(unittest.TestCase):
+    """A stale device or config must fail before any output is opened."""
+
+    def test_the_expected_geometry_is_accepted(self):
+        self.assertIsNone(check_geometry(SRC_NUM_LEDS, 1))
+        self.assertIsNone(check_geometry(SRC_NUM_LEDS, MAX_OUTPUT_LEDS))
+
+    def test_a_foreign_virtual_device_is_rejected(self):
+        with self.assertRaises(RuntimeError):
+            check_geometry(SRC_NUM_LEDS - 1, 50)
+
+    def test_an_impossible_output_count_is_rejected(self):
+        for count in (0, -1, MAX_OUTPUT_LEDS + 1):
+            with self.subTest(count=count):
+                with self.assertRaises(ValueError):
+                    check_geometry(SRC_NUM_LEDS, count)
 
 
 class TestLinearFromDelay(unittest.TestCase):

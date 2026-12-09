@@ -180,12 +180,129 @@ class PreviewPollTests(unittest.TestCase):
         self.assertIsNone(self.window._preview_job)
         self.assertTrue(sock.closed)
 
+    class FakeClient(object):
+        """Stands in for the AF_UNIX datagram socket the manager opens."""
+
+        def __init__(self, reply):
+            self.reply = reply
+            self.calls = []
+
+        def settimeout(self, value):
+            self.calls.append(("settimeout", value))
+
+        def bind(self, name):
+            self.calls.append(("bind", name))
+
+        def sendto(self, payload, path):
+            self.calls.append(("sendto", payload))
+
+        def recvfrom(self, size):
+            return self.reply, "/tmp/client.sock"
+
+        def close(self):
+            self.calls.append(("close",))
+
+    def _push(self, reply):
+        from unittest import mock
+
+        from manager import steamos_wled_manager as module
+
+        client = self.FakeClient(reply)
+        self.window._ready = True
+        with mock.patch.object(module.socket, "socket", lambda *a: client), \
+                mock.patch.object(module.socket, "AF_UNIX", 1, create=True):
+            self.window._send_live_preview()
+        return client
+
+    def test_a_live_push_binds_so_it_can_read_the_answer(self):
+        client = self._push(b'{"ok": true, "applied": {"audio_mode": "bass"}}')
+        self.assertEqual(client.calls[1][0], "bind")
+        self.assertIn("\0steamos-wled-manager-", client.calls[1][1])
+        self.assertEqual(client.calls[-1][0], "close")
+
+    def test_a_refused_value_is_reported_instead_of_applied(self):
+        self._push(b'{"ok": false, "error": "audio_mode"}')
+        self.assertIn("audio_mode", self.window.live_status.get())
+
+    def test_an_accepted_value_says_applied(self):
+        from manager.i18n import translate
+
+        self._push(b'{"ok": true, "applied": {"audio_mode": "bass"}}')
+        self.assertEqual(
+            self.window.live_status.get(),
+            translate(self.window.language, "live_preview_sent"))
+
+    def test_every_pushed_setting_is_accepted_by_the_bridge(self):
+        import sys
+
+        sys.path.insert(0, str(ROOT / "bridge"))
+        import overlays
+
+        pushed = set(self.window._audio_live_payload())
+        self.assertEqual(sorted(pushed - set(overlays.AUDIO_RUNTIME_KEYS)), [])
+
+    def test_advanced_greying_follows_the_mode(self):
+        from manager.i18n import translate
+
+        window = self.window
+        window.audio_mode.set(translate(window.language, "audio_spectrum"))
+        window._audio_mode_changed()
+        self.assertEqual(self._state(window.spectrum_gain_entry), "normal")
+        self.assertEqual(self._state(window.audio_bass_threshold_entry),
+                         "disabled")
+        self.assertEqual(self._state(window.audio_level_floor_entry),
+                         "normal")
+
+        window.audio_mode.set(translate(window.language, "audio_bass"))
+        window._audio_mode_changed()
+        self.assertEqual(self._state(window.spectrum_gain_entry), "disabled")
+        self.assertEqual(self._state(window.audio_bass_threshold_entry),
+                         "normal")
+        # The bass gate is what the guard protects in this mode.
+        self.assertEqual(self._state(window.audio_noise_guard_entry),
+                         "normal")
+
+    def test_the_noise_guard_follows_the_flash_switch(self):
+        from manager.i18n import translate
+
+        window = self.window
+        window.audio_mode.set(translate(window.language, "audio_gradient"))
+        window.beat_enabled.set(False)
+        window._beat_flash_toggled()
+        self.assertEqual(self._state(window.audio_noise_guard_entry),
+                         "disabled")
+        window.beat_enabled.set(True)
+        window._beat_flash_toggled()
+        self.assertEqual(self._state(window.audio_noise_guard_entry),
+                         "normal")
+
+    def test_the_audio_tab_keeps_its_masters_above_the_panels(self):
+        window = self.window
+        self.assertEqual(len(window.notebook.tabs()), 4)
+        self.assertEqual(len(window.level_notebook.tabs()), 2)
+        # The switch and the mode selector are not inside either panel.
+        self.assertIs(window.audio_enabled_check.master, window.audio_tab)
+        self.assertIs(window.audio_mode_combo.master, window.audio_tab)
+        self.assertIs(window.audio_direction_combo.master,
+                      window.regular_page)
+        self.assertIs(window.spectrum_gain_entry.master.master,
+                      window.advanced_page)
+
+    def test_temperature_is_a_tab_of_its_own(self):
+        window = self.window
+        self.assertIs(window.temp_hysteresis_entry.master.master,
+                      window.temperature_tab)
+        for key in ("temp_overlay", "temp_threshold_warm",
+                    "temp_threshold_hot", "temp_indicator_leds",
+                    "temp_hysteresis", "temp_release"):
+            self.assertIn(key, window._text_widgets)
+
     def _state(self, widget):
         return str(widget.cget("state"))
 
     def test_the_two_number_rows_share_one_aligned_grid(self):
         window = self.window
-        window.notebook.select(window.levels_tab)
+        window.notebook.select(window.audio_tab)
         window.update()
         attack = window.audio_attack_entry
         release = window.audio_fall_entry

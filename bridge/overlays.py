@@ -13,7 +13,7 @@ Two kinds of layer, deliberately kept apart:
 * **State layers** are level driven: temperature and audio VU. They are
   not signals but continuously sampled levels, so they can stay active
   for a minute or for a whole gaming session. They release with
-  hysteresis and a hold time, otherwise a sensor reading that sits on
+  hysteresis and a release delay, otherwise a sensor reading that sits on
   its threshold would make the strip flicker on and off.
 
 Neither kind is written back into the base frame. The base frame is
@@ -45,7 +45,6 @@ PRIORITY_ACHIEVEMENT = 80
 PRIORITY_NOTIFICATION = 70
 PRIORITY_USER = 60
 PRIORITY_STATE = 50
-PRIORITY_BASE = 0
 
 EVENT_BOOT = "boot"
 EVENT_SHUTDOWN = "shutdown"
@@ -60,59 +59,48 @@ STATE_AUDIO = "audio"
 GOVERNING_STEAM = "steam"
 
 # Settings the running bridge may accept at runtime (the audio tab in the
-# desktop manager pushes these so a change is visible before saving).
-AUDIO_RUNTIME_KEYS = (
-    "audio_overlay", "audio_threshold", "audio_release", "audio_mode",
-    "audio_direction", "audio_color_low", "audio_color_high",
-    "audio_solid_color", "audio_palette", "spectrum_gain", "spectrum_gamma",
-    "spectrum_agc", "spectrum_attack", "spectrum_release",
-    "beat_flash", "beat_sensitivity",
-    "audio_level_floor", "audio_level_ceiling",
-    "audio_bass_threshold", "audio_bass_adapt", "audio_bass_release",
-    "audio_noise_guard", "audio_peak_hold", "audio_peak_fall",
-)
+# desktop manager pushes these so a change is visible before saving), with
+# the kind of value each one takes and the OverlayConfig attribute it lands
+# in. One table: the key lists below are derived, so a new setting cannot
+# be accepted yet ignored, or converted by the wrong branch.
+AUDIO_SPEC = {
+    "audio_overlay": ("bool", "audio_enabled", None),
+    "audio_threshold": ("number", "audio_threshold", None),
+    "audio_release": ("number", "audio_release", None),
+    "audio_mode": ("choice", "audio_mode",
+                   ("gradient", "solid", "pulse", "spectrum", "bass")),
+    "audio_direction": ("choice", "audio_direction", ("ltr", "rtl", "center")),
+    "audio_color_low": ("color", "audio_color_low", None),
+    "audio_color_high": ("color", "audio_color_high", None),
+    "audio_solid_color": ("color", "audio_solid_color", None),
+    "audio_palette": ("choice", "audio_palette", ("spectrum", "hue", "ratio")),
+    "spectrum_gain": ("number", "spectrum_gain", None),
+    "spectrum_gamma": ("number", "spectrum_gamma", None),
+    "spectrum_agc": ("choice", "spectrum_agc",
+                     ("off", "normal", "vivid", "lazy")),
+    "spectrum_attack": ("number", "spectrum_attack", None),
+    "spectrum_release": ("number", "spectrum_release", None),
+    "beat_flash": ("bool", "beat_flash", None),
+    "beat_sensitivity": ("number", "beat_sensitivity", None),
+    "audio_level_floor": ("number", "audio_level_floor", None),
+    "audio_level_ceiling": ("number", "audio_level_ceiling", None),
+    "audio_bass_threshold": ("number", "audio_bass_threshold", None),
+    "audio_bass_adapt": ("number", "audio_bass_adapt", None),
+    "audio_bass_release": ("number", "audio_bass_release", None),
+    "audio_noise_guard": ("number", "audio_noise_guard", None),
+    "audio_peak_hold": ("number", "audio_peak_hold", None),
+    "audio_peak_fall": ("number", "audio_peak_fall", None),
+}
+AUDIO_RUNTIME_KEYS = tuple(AUDIO_SPEC)
+AUDIO_ATTRIBUTES = {key: spec[1] for key, spec in AUDIO_SPEC.items()}
 AUDIO_CHOICE_KEYS = {
-    "audio_mode": ("gradient", "solid", "pulse", "spectrum", "bass"),
-    "audio_direction": ("ltr", "rtl", "center"),
-    "audio_palette": ("spectrum", "hue", "ratio"),
-    "spectrum_agc": ("off", "normal", "vivid", "lazy"),
-}
-AUDIO_NUMBER_KEYS = (
-    "audio_threshold", "audio_release", "spectrum_gain", "spectrum_gamma",
-    "spectrum_attack", "spectrum_release", "beat_sensitivity",
-    "audio_level_floor", "audio_level_ceiling",
-    "audio_bass_threshold", "audio_bass_adapt", "audio_bass_release",
-    "audio_noise_guard", "audio_peak_hold", "audio_peak_fall",
-)
-AUDIO_BOOLEAN_KEYS = ("audio_overlay", "beat_flash")
-AUDIO_COLOR_KEYS = ("audio_color_low", "audio_color_high",
-                    "audio_solid_color")
-AUDIO_ATTRIBUTES = {
-    "audio_overlay": "audio_enabled",
-    "audio_threshold": "audio_threshold",
-    "audio_release": "audio_release",
-    "audio_mode": "audio_mode",
-    "audio_direction": "audio_direction",
-    "audio_color_low": "audio_color_low",
-    "audio_color_high": "audio_color_high",
-    "audio_solid_color": "audio_solid_color",
-    "audio_palette": "audio_palette",
-    "spectrum_gain": "spectrum_gain",
-    "spectrum_gamma": "spectrum_gamma",
-    "spectrum_agc": "spectrum_agc",
-    "spectrum_attack": "spectrum_attack",
-    "spectrum_release": "spectrum_release",
-    "beat_flash": "beat_flash",
-    "beat_sensitivity": "beat_sensitivity",
-    "audio_level_floor": "audio_level_floor",
-    "audio_level_ceiling": "audio_level_ceiling",
-    "audio_bass_threshold": "audio_bass_threshold",
-    "audio_bass_adapt": "audio_bass_adapt",
-    "audio_bass_release": "audio_bass_release",
-    "audio_peak_hold": "audio_peak_hold",
-    "audio_peak_fall": "audio_peak_fall",
-    "audio_noise_guard": "audio_noise_guard",
-}
+    key: spec[2] for key, spec in AUDIO_SPEC.items() if spec[0] == "choice"}
+AUDIO_NUMBER_KEYS = tuple(
+    key for key, spec in AUDIO_SPEC.items() if spec[0] == "number")
+AUDIO_BOOLEAN_KEYS = tuple(
+    key for key, spec in AUDIO_SPEC.items() if spec[0] == "bool")
+AUDIO_COLOR_KEYS = tuple(
+    key for key, spec in AUDIO_SPEC.items() if spec[0] == "color")
 _TRUE_WORDS = ("1", "true", "yes", "on")
 _FALSE_WORDS = ("0", "false", "no", "off")
 
@@ -236,11 +224,6 @@ def ease_in_out_cubic(t):
     if t < 0.5:
         return 4 * t * t * t
     return 1 - ((-2 * t + 2) ** 3) / 2
-
-
-def ease_out_cubic(t):
-    t = clamp(t, 0.0, 1.0)
-    return 1 - (1 - t) ** 3
 
 
 def smooth_edge(distance, reach, softness=1.0):
@@ -855,7 +838,6 @@ class OverlayManager(object):
         }
         self._states[STATE_TEMPERATURE].release = self.config.temp_release
         self._states[STATE_AUDIO].release = self.config.audio_release
-        self._config_listeners = []
         self._governing = GOVERNING_STEAM
         # Most recent frame handed to the frame loop: the desktop preview
         # shows this instead of rendering a second time, so the two can
@@ -873,11 +855,6 @@ class OverlayManager(object):
         return self._clock() if now is None else now
 
     # -- runtime settings ----------------------------------------------
-    def add_config_listener(self, listener):
-        """Register a callback fired after audio settings change at runtime."""
-        if listener not in self._config_listeners:
-            self._config_listeners.append(listener)
-
     def apply_audio_settings(self, mapping):
         """Apply audio settings to a running strip, without a restart.
 
@@ -958,12 +935,6 @@ class OverlayManager(object):
             layer.latched = False
             layer.last_active = None
             layer.started = None
-
-        for listener in list(self._config_listeners):
-            try:
-                listener(self.config)
-            except Exception as exc:  # a bad listener must not stop the strip
-                log.debug("Config listener failed: %s", exc)
         return applied
 
     # -- base frame ----------------------------------------------------
@@ -1065,18 +1036,6 @@ class OverlayManager(object):
     def blackout(self):
         return self._blackout
 
-    def event_active(self, name, now=None):
-        layer = self._events.get(name)
-        if layer is None:
-            return False
-        return not layer.animation.finished(self.now(now) - layer.started)
-
-    def cancel(self, name):
-        removed = self._events.pop(name, None) is not None
-        if name == self._blackout_source:
-            self.release_blackout()
-        return removed
-
     def cancel_all_events(self):
         self._events.clear()
         self.release_blackout()
@@ -1167,12 +1126,6 @@ class OverlayManager(object):
         return self._state_is_active(layer, self.now(now))
 
     # -- arbitration ---------------------------------------------------
-    def _state_layer(self, name, now):
-        layer = self._states[name]
-        if not self._state_is_active(layer, now):
-            return None
-        return layer
-
     def _active_layers(self, now):
         layers = []
         for name in list(self._events):

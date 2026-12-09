@@ -88,7 +88,6 @@ HDR_FIELDS = [
 
 EFFECT_NAMES = ["patrol", "breath", "factory", "normal", "off", "rainbow", "demo", "manual"]
 EFFECT_MANUAL = EFFECT_NAMES.index("manual")
-EFFECT_OFF = EFFECT_NAMES.index("off")
 
 RENDER_FPS = 40
 RENDER_INTERVAL = 1.0 / RENDER_FPS
@@ -217,6 +216,22 @@ def load_config(path="/etc/steamos-wled.conf"):
         "overlay": {key: cfg.get(section, key) for key in OVERLAY_DEFAULTS},
         "events": {key: cfg.get(section, key) for key in EVENT_DEFAULTS},
     }
+
+
+def check_geometry(num_leds, output_leds):
+    """Fail fast on a device/config mismatch, before any output is opened.
+
+    Steam always publishes 17 logical LEDs; a virtual device advertising
+    anything else means the wrong module or a stale config, and every
+    later frame would be silently mis-sized.
+    """
+    if num_leds != SRC_NUM_LEDS:
+        raise RuntimeError(
+            f"steamos_wled module num_leds must be {SRC_NUM_LEDS}; got {num_leds}"
+        )
+    if not 1 <= output_leds <= MAX_OUTPUT_LEDS:
+        raise ValueError(
+            f"output LED count must be between 1 and {MAX_OUTPUT_LEDS}")
 
 
 def remap_rgb(rgb: list, output_leds: int):
@@ -1119,15 +1134,7 @@ def run(wled_host: str, wled_port: int, device_path: str,
         event_config=None):
     num_leds = read_num_leds()
     log.info("Kernel module reports %d logical LEDs", num_leds)
-    if num_leds != SRC_NUM_LEDS:
-        log.warning("Expected 17 source LEDs; remapper will use the received frame count")
-
-    if num_leds != SRC_NUM_LEDS:
-        raise RuntimeError(
-            f"steamos_wled module num_leds must be {SRC_NUM_LEDS}; got {num_leds}"
-        )
-    if not 1 <= output_leds <= MAX_OUTPUT_LEDS:
-        raise ValueError(f"output LED count must be between 1 and {MAX_OUTPUT_LEDS}")
+    check_geometry(num_leds, output_leds)
 
     outputs = build_outputs(output_mode, wled_host, wled_port,
                             usb_device, usb_baud, usb_protocol)

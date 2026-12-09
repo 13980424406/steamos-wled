@@ -169,14 +169,13 @@ class ValidateSettingsTests(unittest.TestCase):
             dict(self.settings, audio_mode="Bass"))
         self.assertEqual(result["audio_mode"], "bass")
 
-    def test_bass_tuning_survives_a_manager_save(self):
-        # The bass knobs are config-file/CLI only, so saving from the
-        # manager must not drop them.
+    def test_keys_the_manager_does_not_show_survive_a_save(self):
+        # Colors and the idle timeout have no control in the manager, so
+        # saving must not drop what the file already said.
         original = (b"[steamos-wled]\n"
-                    b"audio_mode = bass\n"
-                    b"audio_bass_threshold = 0.2\n"
-                    b"audio_bass_adapt = 3\n"
-                    b"audio_bass_release = 0.5\n")
+                    b"notify_color = 1,2,3\n"
+                    b"achievement_color = 4,5,6\n"
+                    b"overlay_idle_after = 2.5\n")
         settings = admin_helper.validate_settings({
             "output_mode": "wled",
             "wled_host": "192.168.1.50",
@@ -190,9 +189,66 @@ class ValidateSettingsTests(unittest.TestCase):
         parser = configparser.ConfigParser(interpolation=None)
         parser.read_string(data.decode("utf-8"))
         section = "steamos-wled"
-        self.assertEqual(parser.get(section, "audio_bass_threshold"), "0.2")
-        self.assertEqual(parser.get(section, "audio_bass_adapt"), "3")
-        self.assertEqual(parser.get(section, "audio_bass_release"), "0.5")
+        self.assertEqual(parser.get(section, "notify_color"), "1,2,3")
+        self.assertEqual(parser.get(section, "achievement_color"), "4,5,6")
+        self.assertEqual(parser.get(section, "overlay_idle_after"), "2.5")
+
+    def test_the_advanced_knobs_are_validated_and_written(self):
+        settings = admin_helper.validate_settings(dict(
+            self.settings,
+            audio_threshold="0.1",
+            spectrum_gain="2",
+            spectrum_gamma="1.5",
+            audio_level_floor="-50",
+            audio_level_ceiling="-10",
+            audio_noise_guard="0.5",
+            audio_bass_threshold="0.4",
+            audio_bass_adapt="8",
+            audio_bass_release="0.3",
+            temp_hysteresis="6",
+            temp_release="4",
+        ))
+        for key, value in (("audio_threshold", 0.1), ("spectrum_gain", 2.0),
+                           ("spectrum_gamma", 1.5),
+                           ("audio_level_floor", -50.0),
+                           ("audio_level_ceiling", -10.0),
+                           ("audio_noise_guard", 0.5),
+                           ("audio_bass_threshold", 0.4),
+                           ("audio_bass_adapt", 8.0),
+                           ("audio_bass_release", 0.3),
+                           ("temp_hysteresis", 6.0), ("temp_release", 4.0)):
+            self.assertAlmostEqual(settings[key], value, msg=key)
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(
+            admin_helper._config_bytes(settings, b"").decode("utf-8"))
+        self.assertEqual(parser.get("steamos-wled", "spectrum_gain"), "2")
+        self.assertEqual(
+            parser.get("steamos-wled", "audio_level_floor"), "-50")
+
+    def test_advanced_knobs_out_of_range_are_rejected(self):
+        from manager.i18n import translate
+
+        cases = (
+            ({"audio_threshold": "1.5"}, "audio_threshold_range"),
+            ({"spectrum_gain": "5"}, "spectrum_gain_range"),
+            ({"spectrum_gamma": "0.1"}, "spectrum_gamma_range"),
+            ({"audio_level_floor": "-90"}, "audio_level_floor_range"),
+            ({"audio_level_ceiling": "-30"}, "audio_level_ceiling_range"),
+            ({"audio_level_floor": "-16", "audio_level_ceiling": "-12"},
+             "audio_level_ceiling_range"),
+            ({"audio_noise_guard": "2"}, "audio_noise_guard_range"),
+            ({"audio_bass_threshold": "0.95"}, "audio_bass_threshold_range"),
+            ({"audio_bass_adapt": "90"}, "audio_bass_adapt_range"),
+            ({"audio_bass_release": "9"}, "audio_bass_release_range"),
+            ({"temp_hysteresis": "50"}, "temp_hysteresis_range"),
+            ({"temp_release": "99"}, "temp_release_range"),
+        )
+        for overrides, key in cases:
+            with self.subTest(overrides=overrides):
+                settings = dict(self.settings, **overrides)
+                with self.assertRaises(ValueError) as caught:
+                    admin_helper.validate_settings(settings)
+                self.assertIn(translate("zh", key), str(caught.exception))
 
     def test_spectrum_defaults_are_applied_to_older_settings(self):
         result = admin_helper.validate_settings(self.settings)

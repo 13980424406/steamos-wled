@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0+
+#
+# Copyright (C) 2026 Gildas Le Nadan
+"""The desktop manager and the bridge must agree on every setting.
+
+Adding one setting used to mean touching the bridge defaults, the runtime
+key table, the manager defaults, its form and the greying matrix. These
+tests are the guard: a key that exists on one side and not the other, a
+default that drifted, or a runtime attribute that is spelled differently
+fails here instead of quietly doing nothing on the strip.
+"""
+
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "bridge"))
+sys.path.insert(0, str(ROOT))
+
+import overlays  # noqa: E402
+from manager.admin_helper import validate_settings  # noqa: E402
+from manager.steamos_wled_manager import (  # noqa: E402
+    AUDIO_MODE_CODES,
+    DEFAULTS,
+    EXTRA_SETTINGS,
+    audio_control_states,
+)
+from steamos_wled_bridge import OVERLAY_DEFAULTS  # noqa: E402
+
+# The bridge leaves `overlay_mode` empty to mean "not configured"; the
+# manager has to show something, so it shows the effective default.
+KNOWN_DEFAULT_DIFFERENCES = {"overlay_mode"}
+
+
+class SettingsParityTests(unittest.TestCase):
+    def test_the_manager_only_exposes_settings_the_bridge_reads(self):
+        self.assertEqual(sorted(set(EXTRA_SETTINGS) - set(OVERLAY_DEFAULTS)),
+                         [])
+
+    def test_defaults_match(self):
+        for key in sorted(EXTRA_SETTINGS):
+            if key in KNOWN_DEFAULT_DIFFERENCES:
+                continue
+            with self.subTest(key=key):
+                self.assertEqual(
+                    str(DEFAULTS[key]).lower(),
+                    str(OVERLAY_DEFAULTS[key]).lower())
+
+    def test_audio_defaults_exist_for_every_runtime_key(self):
+        for key in overlays.AUDIO_RUNTIME_KEYS:
+            with self.subTest(key=key):
+                self.assertIn(key, OVERLAY_DEFAULTS)
+
+    def test_every_runtime_key_maps_to_a_real_config_attribute(self):
+        config = overlays.OverlayConfig()
+        for key in overlays.AUDIO_RUNTIME_KEYS:
+            with self.subTest(key=key):
+                self.assertTrue(
+                    hasattr(config, overlays.AUDIO_ATTRIBUTES[key]), key)
+
+    def test_the_key_kinds_are_not_empty(self):
+        for table in (overlays.AUDIO_NUMBER_KEYS, overlays.AUDIO_BOOLEAN_KEYS,
+                      overlays.AUDIO_COLOR_KEYS, overlays.AUDIO_CHOICE_KEYS):
+            self.assertTrue(table)
+
+    def test_the_defaults_this_gui_ships_are_accepted_by_the_helper(self):
+        # A default the privileged helper rejects would break every save.
+        raw = dict(
+            DEFAULTS,
+            output_mode="wled",
+            wled_host="192.168.1.50",
+            wled_port="21324",
+            num_leds="17",
+            usb_device=DEFAULTS["usb_serial_device"],
+            usb_baud=DEFAULTS["usb_serial_baud"],
+            usb_protocol=DEFAULTS["usb_serial_protocol"],
+            overlay_blend="0",
+            notify_duration="3.5",
+            achievement_duration="5.0",
+        )
+        validated = validate_settings(raw, language="en")
+        for key in ("audio_threshold", "spectrum_gain", "spectrum_gamma",
+                    "audio_level_floor", "audio_level_ceiling",
+                    "audio_noise_guard", "audio_bass_threshold",
+                    "audio_bass_adapt", "audio_bass_release",
+                    "temp_hysteresis", "temp_release"):
+            with self.subTest(key=key):
+                self.assertAlmostEqual(validated[key], float(DEFAULTS[key]))
+
+    def test_the_greying_matrix_only_names_known_controls(self):
+        # The manager greys user-visible keys; a typo here would leave a
+        # control enabled that does nothing in the selected mode.
+        manager_keys = set(EXTRA_SETTINGS) | {"audio_mode", "audio_overlay"}
+        for mode in AUDIO_MODE_CODES:
+            for beat_flash in (True, False):
+                with self.subTest(mode=mode, beat_flash=beat_flash):
+                    unknown = set(audio_control_states(mode, beat_flash))
+                    unknown -= manager_keys
+                    self.assertEqual(sorted(unknown), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

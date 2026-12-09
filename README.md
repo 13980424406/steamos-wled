@@ -392,7 +392,12 @@ switches the controller on at start and off at shutdown.
 `temp_overlay` reads `/sys/class/thermal/thermal_zone*/temp`,
 `/sys/class/drm/card*/device/hwmon/hwmon*/temp1_input`, and `nvidia-smi`
 every 2 seconds. `temp_indicator_leds` limits the indication to the first
-N pixels (`0` = whole strip).
+N pixels (`0` = whole strip), `temp_threshold_warm`/`temp_threshold_hot`
+set the two colour steps, `temp_hysteresis` is the dead band in °C that
+keeps a reading hovering on a threshold from flickering between colours,
+and `temp_release` is how long the colour lingers after the CPU cools
+down before the strip goes back to Steam. The two temperature timing knobs
+sit on the **Temperature** tab, next to the other temperature settings.
 
 `audio_overlay` captures the default PipeWire sink with `pw-record` and
 shows one of four meters (`audio_mode`):
@@ -530,6 +535,14 @@ reactive usermod exposes:
 | `beat_flash`, `beat_sensitivity` | Short global brightness pulse on detected bass onsets (measured on the low end in the time domain) |
 | `audio_noise_guard` | Noise rejection for beats and the bass gate (1 = default, 0 = off) |
 | `audio_level_floor`, `audio_level_ceiling` | dBFS window of the VU meter (defaults −46…−6) |
+
+`audio_noise_guard`, `audio_level_floor`/`audio_level_ceiling`,
+`audio_threshold`, `spectrum_gain`/`spectrum_gamma` and the three bass
+knobs (`audio_bass_threshold`/`_adapt`/`_release`) live on the **Advanced** panel
+of the audio tab: they are tuned once while watching the dBFS readout, not
+while playing. The knobs there still follow the VU mode — the bass
+ones grey out unless `bass` is selected, and so on — and each one can be
+auditioned live like the rest of the audio tab.
 
 ### Checking the detector itself
 
@@ -780,7 +793,7 @@ duplicate Valve LED devices.
 ### Desktop configuration manager
 
 Open **SteamOS WLED Settings** from the desktop application menu, or run
-`steamos-wled-manager` from a terminal. The manager has three tabs:
+`steamos-wled-manager` from a terminal. The manager has four tabs:
 
 - **Output** — output mode, WLED host/port (with **Detect**, which runs
   the same saved-host → mDNS → local-scan discovery as the installer),
@@ -789,14 +802,23 @@ Open **SteamOS WLED Settings** from the desktop application menu, or run
   `off`), notification and achievement durations, and the four
   boot/shutdown/suspend/resume animations, plus buttons that preview a
   notification or an achievement on the strip.
-- **Temperature / Audio** — the two level layers, their thresholds, the
-  temperature indicator width, VU mode/direction, the hold time after
-  silence, spectrum palette/auto gain/rise/fall, the gradient/solid peak
-  marker (hold and fall time), and beat detection.
+- **Temperature** — the indicator switch, the warm/hot thresholds, how many
+  LEDs it uses, plus the hysteresis and release delay that normally only
+  live in the configuration file. The indication owns the strip while it
+  is active, and hands it back after the delay once the CPU cools down.
+- **Audio** — the **master switch** (`Audio VU meter`) and the **master
+  branch** (`VU mode`) sit at the top, and everything sound-related is their
+  child, split into two panels. *Regular* holds VU direction, the hold time
+  after silence, spectrum palette/auto gain/band smoothing, the
+  gradient/solid peak marker and beat detection. *Advanced* holds the knobs
+  that rarely change: audio overlay trigger level, the dBFS window, noise
+  guard, spectrum gain/gamma and the three bass-gate settings. The
+  advanced panel names the current VU mode, and both panels grey out what
+  that mode does not read.
 
-| Output | Event effects | Temperature / Audio |
-| --- | --- | --- |
-| ![Output tab: WLED host, port, LED count and USB settings](docs/images/manager-output-en.png) | ![Event effects tab: overlay policy, durations and test buttons](docs/images/manager-events-en.png) | ![Temperature and audio tab: thresholds, VU mode and the audio knobs](docs/images/manager-audio-en.png) |
+| Output | Event effects | Temperature | Audio - regular | Audio - advanced |
+| --- | --- | --- | --- | --- |
+| ![Output tab: WLED host, port, LED count and USB settings](docs/images/manager-output-en.png) | ![Event effects tab: overlay policy, durations and test buttons](docs/images/manager-events-en.png) | ![Temperature tab: indicator switch, warm/hot thresholds, LED count, hysteresis and release delay](docs/images/manager-temperature-en.png) | ![Audio tab, regular panel: the master switch and VU mode on top, then direction, hold time, palette, gain, peak marker and beats](docs/images/manager-audio-normal-en.png) | ![Audio tab, advanced panel: trigger level, dBFS window, noise guard and bass knobs, greyed for the current VU mode](docs/images/manager-audio-advanced-en.png) |
 
 Audio controls apply to the running service **as soon as they change**,
 without saving: the manager debounces edits for 250 ms and sends a
@@ -1074,7 +1096,8 @@ From the repository root, the manager tests can be run with:
 
 ```sh
 python3 -m unittest manager.test_admin_helper manager.test_i18n \
-  manager.test_discovery
+  manager.test_discovery manager.test_live_preview \
+  manager.test_settings_parity
 ```
 
 They cover settings validation (including the overlay settings),

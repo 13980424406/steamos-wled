@@ -91,6 +91,17 @@ DEFAULTS = {
     "audio_peak_fall": "3.0",
     "beat_flash": "true",
     "beat_sensitivity": "1.35",
+    "audio_threshold": "0.02",
+    "audio_level_floor": "-46",
+    "audio_level_ceiling": "-6",
+    "audio_noise_guard": "1.0",
+    "spectrum_gain": "1.0",
+    "spectrum_gamma": "0.8",
+    "audio_bass_threshold": "0.25",
+    "audio_bass_adapt": "5.0",
+    "audio_bass_release": "0.12",
+    "temp_hysteresis": "3",
+    "temp_release": "2.0",
 }
 OUTPUT_MODE_CODES = ("wled", "usb", "both")
 OVERLAY_MODE_CODES = ("preempt", "blend", "idle_only", "off")
@@ -111,9 +122,11 @@ AUDIO_DIRECTION_CODES = ("ltr", "rtl", "center")
 #                the flash switch.
 NO_DIRECTION_MODES = ("pulse",)
 SPECTRUM_ONLY_KEYS = ("audio_palette", "spectrum_agc", "spectrum_attack",
-                      "spectrum_release")
+                      "spectrum_release", "spectrum_gain", "spectrum_gamma")
 PEAK_MODES = ("gradient", "solid")
 BEAT_MODE_EXCEPTIONS = ("bass",)
+BASS_ONLY_KEYS = ("audio_bass_threshold", "audio_bass_adapt",
+                  "audio_bass_release")
 
 
 def audio_control_states(mode, beat_flash=True):
@@ -126,6 +139,7 @@ def audio_control_states(mode, beat_flash=True):
     """
     spectrum = mode == "spectrum"
     beat = mode not in BEAT_MODE_EXCEPTIONS
+    bass = mode in BEAT_MODE_EXCEPTIONS
     states = {
         "audio_overlay": True,
         "audio_mode": True,
@@ -138,11 +152,24 @@ def audio_control_states(mode, beat_flash=True):
         "beat_sensitivity": beat and bool(beat_flash),
         "audio_peak_hold": mode in PEAK_MODES,
         "audio_peak_fall": mode in PEAK_MODES,
+        # The level window and the trigger threshold shape the level every
+        # mode draws, so they always apply.
+        "audio_threshold": True,
+        "audio_level_floor": True,
+        "audio_level_ceiling": True,
+        # The guard sits in both detectors: the flash (every mode but bass)
+        # and the bass gate itself.
+        "audio_noise_guard": bass or (beat and bool(beat_flash)),
+        "temp_hysteresis": True,
+        "temp_release": True,
     }
     for key in SPECTRUM_ONLY_KEYS:
         states[key] = spectrum
+    for key in BASS_ONLY_KEYS:
+        states[key] = bass
     return states
-AUDIO_DIRECTION_CODES = ("ltr", "rtl", "center")
+
+
 EXTRA_SETTINGS = (
     "overlay_mode", "overlay_blend",
     "notify_overlay", "notify_duration",
@@ -156,6 +183,10 @@ EXTRA_SETTINGS = (
     "spectrum_agc", "spectrum_attack", "spectrum_release",
     "audio_peak_hold", "audio_peak_fall",
     "beat_flash", "beat_sensitivity",
+    "audio_threshold", "audio_level_floor", "audio_level_ceiling",
+    "audio_noise_guard", "spectrum_gain", "spectrum_gamma",
+    "audio_bass_threshold", "audio_bass_adapt", "audio_bass_release",
+    "temp_hysteresis", "temp_release",
 )
 
 
@@ -357,6 +388,7 @@ class Manager(tk.Tk):
         # Style used for labels whose control is meaningless in the
         # currently selected audio mode.
         ttk.Style().configure("Muted.TLabel", foreground="#8a8a8a")
+        ttk.Style().configure("Section.TLabel", font=("", 9, "bold"))
         self._build_ui()
         if self._language_preference_error is not None:
             messagebox.showwarning(
@@ -446,23 +478,39 @@ class Manager(tk.Tk):
         self.audio_peak_fall = tk.StringVar()
         self.beat_enabled = tk.BooleanVar(value=True)
         self.beat_sensitivity = tk.StringVar()
+        self.audio_threshold = tk.StringVar()
+        self.audio_level_floor = tk.StringVar()
+        self.audio_level_ceiling = tk.StringVar()
+        self.audio_noise_guard = tk.StringVar()
+        self.spectrum_gain = tk.StringVar()
+        self.spectrum_gamma = tk.StringVar()
+        self.audio_bass_threshold = tk.StringVar()
+        self.audio_bass_adapt = tk.StringVar()
+        self.audio_bass_release = tk.StringVar()
+        self.temp_hysteresis = tk.StringVar()
+        self.temp_release = tk.StringVar()
+        self.advanced_mode_hint = tk.StringVar()
 
         self.notebook = ttk.Notebook(outer)
         self.notebook.grid(row=3, column=0, columnspan=2, sticky="nsew")
         self.output_tab = ttk.Frame(self.notebook, padding=10)
         self.events_tab = ttk.Frame(self.notebook, padding=10)
-        self.levels_tab = ttk.Frame(self.notebook, padding=10)
-        for tab in (self.output_tab, self.events_tab, self.levels_tab):
+        self.temperature_tab = ttk.Frame(self.notebook, padding=10)
+        self.audio_tab = ttk.Frame(self.notebook, padding=10)
+        for tab in (self.output_tab, self.events_tab, self.temperature_tab,
+                    self.audio_tab):
             tab.columnconfigure(1, weight=1)
             self.notebook.add(tab)
         self._tabs = (
             (self.output_tab, "tab_output"),
             (self.events_tab, "tab_events"),
-            (self.levels_tab, "tab_levels"),
+            (self.temperature_tab, "tab_temperature"),
+            (self.audio_tab, "tab_audio"),
         )
         self._build_output_tab(self.output_tab)
         self._build_events_tab(self.events_tab)
-        self._build_levels_tab(self.levels_tab)
+        self._build_temperature_tab(self.temperature_tab)
+        self._build_audio_tab(self.audio_tab)
 
         self._status_key = "status_checking"
         self._status_values = {}
@@ -543,7 +591,7 @@ class Manager(tk.Tk):
         row = 0
         self._add_text_widget(
             "events_intro",
-            ttk.Label(parent, wraplength=520, justify="left"),
+            ttk.Label(parent, wraplength=560, justify="left"),
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 8))
         row += 1
         self.overlay_mode_combo = self._code_combo(
@@ -583,34 +631,54 @@ class Manager(tk.Tk):
             self._add_text_widget(key, button)
             button.grid(row=0, column=1 + index, padx=(0, 6))
 
-    def _build_levels_tab(self, parent):
+    def _build_audio_tab(self, parent):
+        """The audio tab: two masters, then the regular/advanced panels.
+
+        "Audio VU meter" is the master switch and "VU mode" the master
+        branch, so both sit above the panels: everything sound-related is
+        their child, and the panels only split it by how often you touch
+        it. Temperature and the event effects are separate tabs.
+        """
+        parent.columnconfigure(1, weight=1)
         row = 0
         self._add_text_widget(
-            "levels_intro",
-            ttk.Label(parent, wraplength=520, justify="left"),
-        ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 8))
-        row += 1
-        self._check(parent, row, "temp_overlay", self.temp_enabled,
-                    columnspan=3)
-        row += 1
-        self._entry(parent, row, "temp_threshold_warm", self.temp_warm)
-        row += 1
-        self._entry(parent, row, "temp_threshold_hot", self.temp_hot)
-        row += 1
-        self._entry(parent, row, "temp_indicator_leds", self.temp_indicator)
+            "audio_intro",
+            ttk.Label(parent, wraplength=560, justify="left"),
+        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 8))
         row += 1
         self.audio_enabled_check = self._check(
-            parent, row, "audio_overlay", self.audio_enabled,
-            columnspan=3, pady=(10, 3))
+            parent, row, "audio_overlay", self.audio_enabled, columnspan=2)
         self.audio_enabled_check.configure(
             command=self._audio_overlay_toggled)
         row += 1
         self.audio_mode_combo = self._code_combo(
             parent, row, "audio_mode", self.audio_mode,
-            ("gradient", "solid", "pulse"), "audio_")
+            AUDIO_MODE_CODES, "audio_")
         self.audio_mode_combo.bind(
             "<<ComboboxSelected>>", self._audio_mode_changed)
-        row += 1
+
+        self.level_notebook = ttk.Notebook(parent)
+        self.level_notebook.grid(row=row + 1, column=0, columnspan=2,
+                                 sticky="nsew", pady=(10, 0))
+        self.regular_page = ttk.Frame(self.level_notebook)
+        self.advanced_page = ttk.Frame(self.level_notebook)
+        for page in (self.regular_page, self.advanced_page):
+            page.columnconfigure(1, weight=1)
+            self.level_notebook.add(page)
+        self._level_tabs = (
+            (self.regular_page, "subtab_regular"),
+            (self.advanced_page, "subtab_advanced"),
+        )
+        self._build_regular_page(self.regular_page)
+        self._build_advanced_page(self.advanced_page)
+
+        self.live_status = tk.StringVar(value="")
+        ttk.Label(parent, textvariable=self.live_status, wraplength=560,
+                  justify="left").grid(row=row + 2, column=0, columnspan=2,
+                                       sticky="w", pady=(6, 0))
+
+    def _build_regular_page(self, parent):
+        row = 0
         self.audio_direction_combo = self._code_combo(
             parent, row, "audio_direction", self.audio_direction,
             ("ltr", "rtl", "center"), "dir_")
@@ -632,9 +700,9 @@ class Manager(tk.Tk):
         self.audio_agc_combo.bind(
             "<<ComboboxSelected>>", self._audio_agc_changed)
         row += 1
-        # Two numbers per row keeps the window inside a 1280x800 desktop: the
-        # band-smoothing pair only matters for `spectrum`, the peak pair only
-        # for `gradient`/`solid`, so one row is always greyed.
+        # Two numbers per row: the band-smoothing pair only matters for
+        # `spectrum`, the peak pair only for `gradient`/`solid`, so one row
+        # is always greyed.
         self.audio_attack_entry, self.audio_fall_entry, \
             self.audio_peak_hold_entry, self.audio_peak_fall_entry = \
             self._entry_grid(
@@ -652,16 +720,77 @@ class Manager(tk.Tk):
         row += 1
         self.beat_sensitivity_entry = self._entry(
             parent, row, "beat_sensitivity", self.beat_sensitivity)
-        row += 1
         for variable in (self.audio_release, self.audio_attack,
                          self.audio_fall, self.beat_sensitivity,
                          self.audio_peak_hold, self.audio_peak_fall):
             variable.trace_add("write", self._schedule_live_preview)
-        self.live_status = tk.StringVar(value="")
+
+    def _build_advanced_page(self, parent):
+        row = 0
+        self._add_text_widget(
+            "advanced_intro",
+            ttk.Label(parent, wraplength=560, justify="left"),
+        ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 2))
         row += 1
-        ttk.Label(parent, textvariable=self.live_status, wraplength=520,
+        ttk.Label(parent, textvariable=self.advanced_mode_hint,
+                  style="Muted.TLabel", wraplength=560,
                   justify="left").grid(row=row, column=0, columnspan=3,
-                                       sticky="w", pady=(6, 0))
+                                       sticky="w", pady=(2, 8))
+
+        row += 1
+        (self.audio_threshold_entry, self.audio_level_floor_entry,
+         self.audio_level_ceiling_entry, self.audio_noise_guard_entry,
+         self.spectrum_gain_entry, self.spectrum_gamma_entry,
+         self.audio_bass_threshold_entry, self.audio_bass_adapt_entry,
+         self.audio_bass_release_entry) = self._entry_grid(parent, row, (
+             (("audio_threshold", self.audio_threshold),
+              ("audio_level_floor", self.audio_level_floor)),
+             (("audio_level_ceiling", self.audio_level_ceiling),
+              ("audio_noise_guard", self.audio_noise_guard)),
+             (("spectrum_gain", self.spectrum_gain),
+              ("spectrum_gamma", self.spectrum_gamma)),
+             (("audio_bass_threshold", self.audio_bass_threshold),
+              ("audio_bass_adapt", self.audio_bass_adapt)),
+             (("audio_bass_release", self.audio_bass_release),),
+         ))
+
+        for variable in (self.audio_threshold, self.audio_level_floor,
+                         self.audio_level_ceiling, self.audio_noise_guard,
+                         self.spectrum_gain, self.spectrum_gamma,
+                         self.audio_bass_threshold, self.audio_bass_adapt,
+                         self.audio_bass_release):
+            variable.trace_add("write", self._schedule_live_preview)
+
+    def _build_temperature_tab(self, parent):
+        parent.columnconfigure(1, weight=1)
+        row = 0
+        self._add_text_widget(
+            "temperature_intro",
+            ttk.Label(parent, wraplength=560, justify="left"),
+        ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        row += 1
+        self._check(parent, row, "temp_overlay", self.temp_enabled,
+                    columnspan=3)
+        row += 1
+        self._entry(parent, row, "temp_threshold_warm", self.temp_warm)
+        row += 1
+        self._entry(parent, row, "temp_threshold_hot", self.temp_hot)
+        row += 1
+        self._entry(parent, row, "temp_indicator_leds", self.temp_indicator)
+        row += 1
+        self.temp_hysteresis_entry, self.temp_release_entry = self._entry_grid(
+            parent, row, (
+                (("temp_hysteresis", self.temp_hysteresis),
+                 ("temp_release", self.temp_release)),
+            ))
+        for variable in (self.temp_hysteresis, self.temp_release):
+            variable.trace_add("write", self._schedule_live_preview)
+
+    def _section(self, parent, row, key, pady=(2, 0)):
+        label = ttk.Label(parent, style="Section.TLabel")
+        self._add_text_widget(key, label)
+        label.grid(row=row, column=0, columnspan=3, sticky="w", pady=pady)
+        return label
 
     def _add_text_widget(self, key, widget):
         self._text_widgets[key] = widget
@@ -772,6 +901,17 @@ class Manager(tk.Tk):
             "audio_peak_fall": self.audio_peak_fall_entry,
             "beat_flash": self.beat_flash_check,
             "beat_sensitivity": self.beat_sensitivity_entry,
+            "audio_threshold": self.audio_threshold_entry,
+            "audio_level_floor": self.audio_level_floor_entry,
+            "audio_level_ceiling": self.audio_level_ceiling_entry,
+            "audio_noise_guard": self.audio_noise_guard_entry,
+            "spectrum_gain": self.spectrum_gain_entry,
+            "spectrum_gamma": self.spectrum_gamma_entry,
+            "audio_bass_threshold": self.audio_bass_threshold_entry,
+            "audio_bass_adapt": self.audio_bass_adapt_entry,
+            "audio_bass_release": self.audio_bass_release_entry,
+            "temp_hysteresis": self.temp_hysteresis_entry,
+            "temp_release": self.temp_release_entry,
         }
 
     def _apply_audio_control_states(self):
@@ -783,6 +923,9 @@ class Manager(tk.Tk):
         widgets = self._audio_control_widgets()
         states = audio_control_states(self._audio_mode_value,
                                       self.beat_enabled.get())
+        self.advanced_mode_hint.set(translate(
+            self.language, "advanced_mode_hint",
+            mode=translate(self.language, "audio_" + self._audio_mode_value)))
         for key, widget in widgets.items():
             enabled = states.get(key, True)
             if isinstance(widget, ttk.Combobox):
@@ -887,6 +1030,24 @@ class Manager(tk.Tk):
                 self.audio_peak_hold.get(), 0.35),
             "audio_peak_fall": "%g" % _as_float(
                 self.audio_peak_fall.get(), 3.0),
+            "audio_threshold": "%g" % _as_float(
+                self.audio_threshold.get(), 0.02),
+            "spectrum_gain": "%g" % _as_float(
+                self.spectrum_gain.get(), 1.0),
+            "spectrum_gamma": "%g" % _as_float(
+                self.spectrum_gamma.get(), 0.8),
+            "audio_level_floor": "%g" % _as_float(
+                self.audio_level_floor.get(), -46.0),
+            "audio_level_ceiling": "%g" % _as_float(
+                self.audio_level_ceiling.get(), -6.0),
+            "audio_noise_guard": "%g" % _as_float(
+                self.audio_noise_guard.get(), 1.0),
+            "audio_bass_threshold": "%g" % _as_float(
+                self.audio_bass_threshold.get(), 0.25),
+            "audio_bass_adapt": "%g" % _as_float(
+                self.audio_bass_adapt.get(), 5.0),
+            "audio_bass_release": "%g" % _as_float(
+                self.audio_bass_release.get(), 0.12),
         }
 
     def _schedule_live_preview(self, *_args):
@@ -906,17 +1067,42 @@ class Manager(tk.Tk):
             return
         settings = self._audio_live_payload()
         try:
-            self._send_socket(audio_preview_command(settings))
-        except (OSError, ValueError) as exc:
+            reply = self._send_socket(
+                audio_preview_command(settings), expect_reply=True)
+        except (OSError, ValueError, AttributeError) as exc:
             self.live_status.set(translate(
                 self.language, "live_preview_offline", detail=exc))
             return
+        if reply is not None and not reply.get("ok", True):
+            # The bridge checks every value again; saying "sent" for a
+            # value it refused would leave the form and the strip disagreeing.
+            self.live_status.set(translate(
+                self.language, "live_preview_rejected",
+                detail=reply.get("error", "")))
+            return
         self.live_status.set(translate(self.language, "live_preview_sent"))
 
-    def _send_socket(self, text):
+    def _send_socket(self, text, expect_reply=False):
         client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         try:
+            client.settimeout(0.2)
+            try:
+                # The bridge answers to the address the datagram came from,
+                # so an unbound socket can never read the answer.
+                client.bind("\0steamos-wled-manager-%d" % os.getpid())
+            except (OSError, ValueError):
+                pass
             client.sendto(text.encode("utf-8"), EVENT_SOCKET)
+            if not expect_reply:
+                return None
+            try:
+                payload = client.recvfrom(4096)[0].decode("utf-8", "replace")
+            except (OSError, socket.timeout):
+                return None
+            try:
+                return json.loads(payload)
+            except ValueError:
+                return None
         finally:
             client.close()
 
@@ -936,6 +1122,8 @@ class Manager(tk.Tk):
             widget.configure(text=translate(self.language, key))
         for tab, key in self._tabs:
             self.notebook.tab(tab, text=translate(self.language, key))
+        for tab, key in self._level_tabs:
+            self.level_notebook.tab(tab, text=translate(self.language, key))
         self.language_var.set(LANGUAGE_NAMES[self.language])
         self.output_mode_combo.configure(
             values=tuple(
@@ -1103,6 +1291,20 @@ class Manager(tk.Tk):
         self.audio_peak_fall.set(settings.get("audio_peak_fall", "3.0"))
         self.beat_enabled.set(_as_bool(settings.get("beat_flash"), True))
         self.beat_sensitivity.set(settings.get("beat_sensitivity", "1.35"))
+        self.audio_threshold.set(settings.get("audio_threshold", "0.02"))
+        self.audio_level_floor.set(settings.get("audio_level_floor", "-46"))
+        self.audio_level_ceiling.set(
+            settings.get("audio_level_ceiling", "-6"))
+        self.audio_noise_guard.set(settings.get("audio_noise_guard", "1.0"))
+        self.spectrum_gain.set(settings.get("spectrum_gain", "1.0"))
+        self.spectrum_gamma.set(settings.get("spectrum_gamma", "0.8"))
+        self.audio_bass_threshold.set(
+            settings.get("audio_bass_threshold", "0.25"))
+        self.audio_bass_adapt.set(settings.get("audio_bass_adapt", "5.0"))
+        self.audio_bass_release.set(
+            settings.get("audio_bass_release", "0.12"))
+        self.temp_hysteresis.set(settings.get("temp_hysteresis", "3"))
+        self.temp_release.set(settings.get("temp_release", "2.0"))
         self._apply_language()
         if self._config_load_failed:
             self.save_button.configure(state="disabled")
@@ -1165,6 +1367,17 @@ class Manager(tk.Tk):
             "audio_peak_fall": self.audio_peak_fall.get(),
             "beat_flash": self.beat_enabled.get(),
             "beat_sensitivity": self.beat_sensitivity.get(),
+            "audio_threshold": self.audio_threshold.get(),
+            "audio_level_floor": self.audio_level_floor.get(),
+            "audio_level_ceiling": self.audio_level_ceiling.get(),
+            "audio_noise_guard": self.audio_noise_guard.get(),
+            "spectrum_gain": self.spectrum_gain.get(),
+            "spectrum_gamma": self.spectrum_gamma.get(),
+            "audio_bass_threshold": self.audio_bass_threshold.get(),
+            "audio_bass_adapt": self.audio_bass_adapt.get(),
+            "audio_bass_release": self.audio_bass_release.get(),
+            "temp_hysteresis": self.temp_hysteresis.get(),
+            "temp_release": self.temp_release.get(),
         }
 
     def _admin_command(self, args):
@@ -1377,6 +1590,28 @@ class Manager(tk.Tk):
             "%g" % validated["audio_peak_hold"],
             "--audio-peak-fall",
             "%g" % validated["audio_peak_fall"],
+            "--audio-threshold",
+            "%g" % validated["audio_threshold"],
+            "--audio-level-floor",
+            "%g" % validated["audio_level_floor"],
+            "--audio-level-ceiling",
+            "%g" % validated["audio_level_ceiling"],
+            "--audio-noise-guard",
+            "%g" % validated["audio_noise_guard"],
+            "--spectrum-gain",
+            "%g" % validated["spectrum_gain"],
+            "--spectrum-gamma",
+            "%g" % validated["spectrum_gamma"],
+            "--audio-bass-threshold",
+            "%g" % validated["audio_bass_threshold"],
+            "--audio-bass-adapt",
+            "%g" % validated["audio_bass_adapt"],
+            "--audio-bass-release",
+            "%g" % validated["audio_bass_release"],
+            "--temp-hysteresis",
+            "%g" % validated["temp_hysteresis"],
+            "--temp-release",
+            "%g" % validated["temp_release"],
         ]
         if self.has_autostart:
             args.extend(

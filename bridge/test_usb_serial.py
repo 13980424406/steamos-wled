@@ -13,12 +13,16 @@ Run with:
 
 import errno
 import os
-import pty
 import select
-import termios
 import unittest
 
-from usb_serial import (
+if os.name == "nt":  # pragma: no cover - these tests need a real tty
+    raise unittest.SkipTest("pty/termios are not available on Windows")
+
+import pty  # noqa: E402
+import termios  # noqa: E402
+
+from usb_serial import (  # noqa: E402
     UsbSerialOutput,
     _BAUD_RATES,
     _validate_settings,

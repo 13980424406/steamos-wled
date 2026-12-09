@@ -221,7 +221,7 @@ Steam Machine 有一条 17 颗像素的 **Light Bar（灯带）**，以及电源
 | 状态型 | 温度、音频 VU | 数秒到数小时 | 默认接管（`preempt`） |
 
 温度和音频是**电平**而不是事件：CPU 会整局游戏保持高温，只要有声音 VU 表就应
-持续。因此两者都带滞回（默认 3 °C）和释放保持（温度 2 秒，音频静音后
+持续。因此两者都带滞回（默认 3 °C）和释放延时（温度 2 秒，音频静音后
 0.8 秒），避免读数在阈值附近抖动导致灯带闪烁。
 
 优先级从高到低：
@@ -299,7 +299,11 @@ printf 'achievement' | socat - UNIX-SENDTO:/run/steamos-wled/events.sock
 
 `temp_overlay` 每 2 秒读取 `/sys/class/thermal/thermal_zone*/temp`、
 `/sys/class/drm/card*/device/hwmon/hwmon*/temp1_input` 和 `nvidia-smi`。
-`temp_indicator_leds` 可把指示限制在前 N 颗灯珠（`0` 表示整条）。
+`temp_indicator_leds` 可把指示限制在前 N 颗灯珠（`0` 表示整条），
+`temp_threshold_warm`/`temp_threshold_hot` 是两个颜色台阶，`temp_hysteresis`
+是阈值处的死区（°C），避免读数在阈值上来回抖动导致颜色闪烁，`temp_release`
+是降温后延迟多久才把灯带交回 Steam（秒），因此颜色不会因为一次
+瞬时降温就闪没。这两个时间参数在 **温度** 标签页里，和其余温度项放在一起。
 
 `audio_overlay` 通过 `pw-record` 捕获默认 PipeWire 输出，提供四种显示方式
 （`audio_mode`）：
@@ -415,6 +419,13 @@ audio_bass_release = 0.12
 | `audio_noise_guard` | 节拍与低音门控的噪声抑制（1 默认，0 关闭） |
 | `audio_level_floor`、`audio_level_ceiling` | VU 表的 dBFS 窗口（默认 −46…−6） |
 
+`audio_noise_guard`、`audio_level_floor`/`audio_level_ceiling`、
+`audio_threshold`、`spectrum_gain`/`spectrum_gamma` 以及三个低音炮参数
+（`audio_bass_threshold`/`_adapt`/`_release`）都在 **音频** 标签页的 **高级**
+面板里：它们是"看着 dBFS 读数调一次"的参数，而不是边放音乐边改的参数。这些控件同样跟随
+VU 模式——没选低音炮时三个低音参数变灰，其余同理——也都能像其它音频参数一样
+实时试听。
+
 ### 检验检测器本身
 
 `tools/beat_accuracy.py` 会拿“鼓点时间完全已知”的合成音轨跑真实的整条分析
@@ -517,7 +528,8 @@ Steam 从未输出过帧，则熄灭。
 
 两者默认关闭，因为激活期间会遮住 Steam 自身效果。所有设置位于
 `/etc/steamos-wled.conf`，也可以在桌面管理器中修改——其中的
-“温度 · 音频”标签页提供下面的 VU 模式、频谱配色、自动增益与节拍调节。
+“音频”标签页提供下面的 VU 模式、频谱配色、自动增益与节拍调节，其“高级”面板
+收纳不常改的参数；温度相关项在“温度”标签页。
 
 ## 一键安装
 
@@ -627,19 +639,23 @@ sudo ./install.sh --no-prompt --discover-wled --num-leds 64
 ### 桌面配置工具
 
 从桌面应用程序菜单打开 **SteamOS WLED Settings**，或在终端运行
-`steamos-wled-manager`。管理器分为三个标签页：
+`steamos-wled-manager`。管理器分为四个标签页：
 
 - **输出**：输出方式、WLED 地址/端口（**自动检测**会执行与安装器相同的
   “已有地址 → mDNS → 本地扫描”流程）、物理 LED 数量、USB 设备/波特率/协议。
 - **事件灯效**：叠加策略（`preempt`、`blend`、`idle_only`、`off`）、通知与
   成就持续时间、启动/关机/休眠/唤醒四个动画，以及预览通知和成就的按钮。
-- **温度 / 音频**：两个状态层、阈值、温度指示灯珠数、VU 模式/方向、静音后
-  的保持时间、频谱配色/自动增益/频段平滑、渐变/单色的峰值点（保持与回落
-  时间），以及节拍检测。
+- **温度**：温度指示开关、偏热/过热阈值、指示灯珠数，以及通常只在配置文件里的
+  温度死区与降温后延时释放。温度指示是持续状态，CPU 降温后要等这段延时才交回灯带。
+- **音频**：顶部是**总开关**（`音频 VU 表`）和**总分支**（`VU 模式`），其下再分
+  两个面板。**常规**放 VU 方向、静音后保持时间、频谱配色/自动增益/频段平滑、
+  渐变/单色的峰值点（保持与回落）与节拍检测；**高级**放不常改的参数：音频叠加
+  触发电平、VU 的 dBFS 窗口、噪声抑制、频谱灵敏度/响应曲线、三个低音门控参数，
+  面板顶部会写明当前 VU 模式。灰显规则与常规面板一致。
 
-| 输出 | 事件灯效 | 温度 / 音频 |
-| --- | --- | --- |
-| ![输出页：WLED 地址、端口、灯珠数量与 USB 串口设置](docs/images/manager-output-zh.png) | ![事件灯效页：叠加策略、各事件时长与测试按钮](docs/images/manager-events-zh.png) | ![温度 / 音频页：阈值、VU 模式与音频参数](docs/images/manager-audio-zh.png) |
+| 输出 | 事件灯效 | 温度 | 音频 · 常规 | 音频 · 高级 |
+| --- | --- | --- | --- | --- |
+| ![输出页：WLED 地址、端口、灯珠数量与 USB 串口设置](docs/images/manager-output-zh.png) | ![事件灯效页：叠加策略、各事件时长与测试按钮](docs/images/manager-events-zh.png) | ![温度页：指示开关、偏热/过热阈值、灯珠数、死区与降温后延时释放](docs/images/manager-temperature-zh.png) | ![音频页常规子面板：总开关与 VU 模式在上，方向、保持时间、配色、增益、峰值点、节拍在下](docs/images/manager-audio-normal-zh.png) | ![音频页高级子面板：触发电平、VU 窗口、噪声抑制、低音参数，按当前 VU 模式变灰](docs/images/manager-audio-advanced-zh.png) |
 
 音频类选项**改动即生效**，无需保存：管理器在 250 ms 防抖后，通过桥接程序的
 事件套接字发送一行 `config …`，因此可以边放音乐边试配色、试节拍灵敏度。
@@ -874,7 +890,8 @@ fanout 隔离，以及 USB 串口编码/重连（包括伪终端测试）。叠�
 
 ```sh
 python3 -m unittest manager.test_admin_helper manager.test_i18n \
-  manager.test_discovery
+  manager.test_discovery manager.test_live_preview \
+  manager.test_settings_parity
 ```
 
 覆盖设置校验（含叠加层设置）、语言、自动启动、SteamOS 只读状态及配置回滚，
