@@ -24,6 +24,7 @@ strip widget polls).
 """
 
 import argparse
+import os
 import socket
 import sys
 
@@ -83,6 +84,12 @@ def main(argv=None):
         return 1
     try:
         client.settimeout(1.5)
+        # An unbound datagram socket has no address for the bridge to answer
+        # to, so `status`/`config`/`preview` would silently print nothing.
+        try:
+            client.bind("\0steamos-wled-cli-%d" % os.getpid())
+        except (OSError, ValueError):
+            pass
         client.sendto(message.encode("utf-8"), args.socket)
         if args.event in ("status", "ping", "config", "preview"):
             try:

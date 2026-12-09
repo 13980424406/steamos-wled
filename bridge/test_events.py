@@ -9,6 +9,7 @@ started here; what is tested is everything that decides *what* they do,
 which is where the bugs live.
 """
 
+import itertools
 import json
 import os
 import socket
@@ -102,6 +103,23 @@ class TestClassifyNotification(unittest.TestCase):
             EVENT_NOTIFICATION)
 
 
+_CLIENT_COUNTER = itertools.count()
+
+
+def bound_client(directory):
+    """A datagram client with an address of its own.
+
+    The bridge answers by sending back to the address ``recvfrom`` reported,
+    so a client that was never bound cannot receive anything and every reply
+    silently times out.
+    """
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    client.bind(os.path.join(
+        directory, "client-%d.sock" % next(_CLIENT_COUNTER)))
+    client.settimeout(2.0)
+    return client
+
+
 @unittest.skipIf(os.name == "nt", "AF_UNIX datagrams are not available here")
 class TestEventSocketServer(unittest.TestCase):
     def setUp(self):
@@ -114,10 +132,14 @@ class TestEventSocketServer(unittest.TestCase):
         if not self.server.start():
             self.skipTest("UNIX datagram socket unavailable")
 
+    def _client(self):
+        # An unbound datagram socket has no address the bridge could answer
+        # to, so the reply is dropped: give the client one of its own.
+        return bound_client(self.directory)
+
     def _send(self, text, expect_reply=False):
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        client = self._client()
         self.addCleanup(client.close)
-        client.settimeout(2.0)
         client.sendto(text.encode("utf-8"), self.path)
         if expect_reply:
             return client.recvfrom(4096)[0].decode("utf-8")
@@ -154,13 +176,10 @@ class TestEventSocketServer(unittest.TestCase):
         self.assertIn('"mode"', reply)
 
     def test_preview_replies_with_the_last_frame(self):
-        # The desktop manager draws this; a bound client is required
-        # because an unbound datagram socket cannot receive the answer.
+        # The desktop manager draws this, so the answer has to come back.
         self.manager.compose()
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        client = self._client()
         self.addCleanup(client.close)
-        client.bind("\0steamos-wled-test-%d" % os.getpid())
-        client.settimeout(2.0)
         client.sendto(b"preview", self.path)
         reply = json.loads(client.recvfrom(65536)[0].decode("utf-8"))
         self.assertTrue(reply["ok"])
@@ -191,9 +210,8 @@ class TestRuntimeConfig(unittest.TestCase):
             self.skipTest("UNIX datagram socket unavailable")
 
     def test_config_command_reaches_the_overlay(self):
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        client = bound_client(self.directory)
         self.addCleanup(client.close)
-        client.settimeout(2.0)
         client.sendto(b"config audio_mode=spectrum audio_palette=hue",
                       self.path)
         reply = client.recvfrom(4096)[0].decode("utf-8")
@@ -206,9 +224,8 @@ class TestRuntimeConfig(unittest.TestCase):
         self.addCleanup(server.stop)
         if not server.start():
             self.skipTest("UNIX datagram socket unavailable")
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        client = bound_client(self.directory)
         self.addCleanup(client.close)
-        client.settimeout(2.0)
         client.sendto(b"config audio_mode=spectrum", self.path + "2")
         reply = client.recvfrom(4096)[0].decode("utf-8")
         self.assertIn('"ok": false', reply)
