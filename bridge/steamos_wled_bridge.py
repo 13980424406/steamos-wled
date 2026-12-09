@@ -151,6 +151,7 @@ OVERLAY_DEFAULTS = {
     "audio_bass_threshold": "0.25",
     "audio_bass_adapt": "5.0",
     "audio_bass_release": "0.12",
+    "audio_noise_guard": "1.0",
 }
 
 # Wiring for the event sources; kept separate from the layer settings
@@ -1005,6 +1006,7 @@ class AudioRuntime(object):
             bass_threshold=config.audio_bass_threshold,
             bass_adapt=config.audio_bass_adapt,
             bass_release=config.audio_bass_release,
+            noise_guard=config.audio_noise_guard,
         )
 
     def _start_monitor(self):

@@ -357,6 +357,7 @@ python3 tools/led_event.py achievement
 python3 tools/led_event.py notification 0,120,255 2.5
 python3 tools/led_event.py suspend
 python3 tools/led_event.py status   # prints the layer that owns the strip
+python3 tools/led_event.py preview  # the frame on the strip, as JSON
 python3 tools/led_event.py clear    # cancel pending event layers
 ```
 
@@ -405,8 +406,12 @@ shows one of four meters (`audio_mode`):
 | `bass` | Subwoofer look: the whole strip slams on with the low end and goes black between hits |
 
 `bass` watches only the low end (a 120 Hz one-pole low pass, measured in
-the time domain) and turns the strip into a single light: loud bass is
-full brightness, quiet bass is black. It also refuses anything that is
+the time domain) and turns the strip into a single strobe: loud bass slams
+it on, quiet bass blacks it out. Two things move together with the hit —
+**how many LEDs are lit** (the bar fills up from one end, or outward from
+the centre, following `audio_direction`) and **how bright they are** (35 %
+at the gate threshold up to 100 %), so a kick reads as a full-length slam
+and the decay shrinks *and* dims the bar. It also refuses anything that is
 not a drum: a kick concentrates its energy in one or two bands, while
 white noise, rain or a fan fills them all, so a flat spectrum keeps the
 gate shut however loud it is (measured band contrast: 0.06–0.18 for
@@ -451,6 +456,23 @@ With those values a 128 BPM four-on-the-floor track gives, every beat:
 strip, and make sure the music reaches the **default** output — the
 capture is a monitor of that sink.
 
+How it behaves, in order:
+
+1. **The low end is measured in the time domain** (two cascaded 120 Hz one
+   pole filters, linear RMS ×3, not the dB-mapped spectrum) so a loud mix
+   still has headroom for a kick.
+2. **Noise is refused** (white/pink/brown noise, rain, fans) by combining
+   the low-band energy share with a smoothed spectral tonality.
+3. **The gate compares that level with an adaptive floor**: loud bass is
+   full brightness, quiet bass is black, and a *sustained* note fades out
+   over `audio_bass_adapt` seconds instead of holding the strip lit.
+4. **Rise is instant, fall is exponential** (`audio_bass_release`), so each
+   hit slams on and decays like a strobe rather than a fade.
+5. **The bar fills and brightens together** (`audio_solid_color`): the lit
+   length follows the gate and the brightness ramps from 35 % to 100 %, so
+   the strip reads as one slam that shrinks away; the beat-flash multiplier
+   is *not* applied on top, because the gate already is the pulse.
+
 It is completely independent of Steam: anything that reaches the default
 output — music, a browser, a video player, Steam's own UI sounds — drives
 the meter, and it works with Steam closed. Nothing about it depends on the
@@ -473,7 +495,60 @@ reactive usermod exposes:
 | `spectrum_attack`, `spectrum_release` | Rise fast, fall slow (0.05–1, higher = snappier) |
 | `audio_palette` (`spectrum`/`hue`/`ratio`) | Colors: fixed gradient by pitch, one hue rotating with the bass (the liveliest), or one color mixed from bass/mid/treble energy |
 | `beat_flash`, `beat_sensitivity` | Short global brightness pulse on detected bass onsets (measured on the low end in the time domain) |
+| `audio_noise_guard` | Noise rejection for beats and the bass gate (1 = default, 0 = off) |
 | `audio_level_floor`, `audio_level_ceiling` | dBFS window of the VU meter (defaults −46…−6) |
+
+### Checking the detector itself
+
+`tools/beat_accuracy.py` runs the real analysis chain over synthesised
+tracks whose drum times are known exactly, so "it flashes at random" can be
+replaced with numbers. Two families: synthetic edge cases and real-world
+grooves (house, techno, trance, dubstep, drum & bass, boom-bap, reggaeton,
+3/4 waltz, rock, quiet master, clipped master, lo-fi, ambient, sparse).
+
+```sh
+python3 tools/beat_accuracy.py                  # synthetic edge cases
+python3 tools/beat_accuracy.py --grooves        # genre grooves
+python3 tools/beat_accuracy.py --all --verbose  # both, with every miss
+python3 tools/beat_accuracy.py --bpm 128
+python3 tools/beat_accuracy.py --noise-guard 0  # see the other trade-off
+```
+
+Ground truth is the **low-end** hits (kicks and the offbeat bass note); a
+detection on a snare is reported separately, since a sub-bass-driven strip
+cannot see a snare. Detections and expected hits in the first 150 ms are
+excluded (a capture starts somewhere, and the opening hit has no history).
+
+A hit must also rise clearly above the low end's own recent mean (1.25×
+over the last 100 ms). That is what keeps a **held note** from being read
+as a drum roll: the 20 ms chunk RMS of a sustained 60 Hz tone ripples by
+up to 18 % (1.2 cycles per chunk, so each chunk integrates a different
+phase), and without the rule the detector fired at its refractory limit —
+5.5 "beats" per second on a drone or an organ pad. Held tones measure
+1.03–1.09 while real hits never drop below 1.41.
+
+Current results: **33 of 33 scenarios at 100 %/100 %**, mean timing error
+−8…+4 ms, worst case 47 ms:
+
+```
+kick 90..174 BPM          1.00/1.00     house 124          1.00/0.97
+kick+bass 128             1.00/1.00     techno 132         1.00/1.00
+kick+pad / +hats          1.00/1.00     trance 138         1.00/0.97
+kick+noise 120            1.00/1.00     dubstep half-time  1.00/1.00
+full mix 128              1.00/1.00     drum&bass 174      1.00/1.00
+kick over drone           1.00/1.00     boom-bap 90        1.00/1.00
+ambient / drone 50,60,82 Hz / white / pink / brown      0 false beats
+quiet master 120          1.00/1.00     reggaeton 92       1.00/0.95
+clipped master 128        1.00/1.00     waltz 3/4 90       1.00/1.00
+rock 120 soft kick        1.00/1.00     ambient beat 70    1.00/1.00
+lo-fi 80 + vinyl hiss     0.91 recall, 0.77 precision   ← known limit
+```
+
+The one known limit is a sparse kick under a continuous **vinyl-hiss/rain**
+bed: recall stays high (91 %) but a few hiss swells also flash, because a
+noise bed at a musical level is genuinely ambiguous with a sub-bass line.
+If you DJ over such a bed, `audio_noise_guard = 0` trades noise rejection
+for beats (`--noise-guard 0` shows both sides).
 
 `beat_flash` applies to every audio mode, not just `spectrum`.
 
@@ -500,7 +575,10 @@ settings are wrong for the music. Three things matter:
    It prints the 20 ms level meter, the 16 band levels and the strip that
    would be sent, and marks every `BEAT`. If `BEAT` never appears, the
    music has no bass transient at that level; if the level sits at full
-   scale, the dB window is too narrow.
+   scale, the dB window is too narrow. The desktop manager shows the same
+   strip as a live widget at the bottom of its window (see
+   [Desktop configuration manager](#desktop-configuration-manager)), which
+   is enough when you only need to see the colours.
 
 2. **Use `spectrum` for rhythm.** A VU bar only changes *length*, which
    reads as brightness. `audio_mode = spectrum` gives one bar per band, so
@@ -679,8 +757,26 @@ without saving: the manager debounces edits for 250 ms and sends a
 `config …` line over the bridge's event socket, so a palette or beat
 sensitivity can be auditioned against live music. Nothing is written to
 `/etc/steamos-wled.conf` until **Save and Apply**, and if the service is
-not running the tab says so instead of silently doing nothing. The same
-path is available from a terminal:
+not running the tab says so instead of silently doing nothing. Controls
+that the selected VU mode does not read are greyed out, so a value cannot
+be tuned in vain:
+
+At the bottom of the window a **live strip** mirrors the LEDs. The manager
+polls the bridge fourteen times a second (`preview` on the event socket)
+for the frame the frame loop last sent, so what the widget shows is the
+pixels on the strip, not a second renderer's guess — Steam frames, events,
+temperature and audio all included. Untick **Live strip** to stop the
+polling; a stopped service simply leaves the widget dark.
+
+| VU mode | Direction | Palette / auto gain / rise / fall | Beat flash |
+| --- | --- | --- | --- |
+| Gradient, Solid | yes | no | yes |
+| Pulse | no (whole bar) | no | yes |
+| Spectrum | yes | yes | yes |
+| Subwoofer (bass) | yes — the bar fills from one end | no | no — the gate *is* the pulse |
+
+The hold time after silence applies to every mode: it decides when the
+strip is handed back to Steam. The same path is available from a terminal:
 
 ```sh
 python3 tools/led_event.py config audio_mode=spectrum beat_sensitivity=1.6

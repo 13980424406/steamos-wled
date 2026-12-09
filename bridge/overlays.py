@@ -69,6 +69,7 @@ AUDIO_RUNTIME_KEYS = (
     "beat_flash", "beat_sensitivity",
     "audio_level_floor", "audio_level_ceiling",
     "audio_bass_threshold", "audio_bass_adapt", "audio_bass_release",
+    "audio_noise_guard",
 )
 AUDIO_CHOICE_KEYS = {
     "audio_mode": ("gradient", "solid", "pulse", "spectrum", "bass"),
@@ -81,6 +82,7 @@ AUDIO_NUMBER_KEYS = (
     "spectrum_attack", "spectrum_release", "beat_sensitivity",
     "audio_level_floor", "audio_level_ceiling",
     "audio_bass_threshold", "audio_bass_adapt", "audio_bass_release",
+    "audio_noise_guard",
 )
 AUDIO_BOOLEAN_KEYS = ("audio_overlay", "beat_flash")
 AUDIO_COLOR_KEYS = ("audio_color_low", "audio_color_high",
@@ -107,6 +109,7 @@ AUDIO_ATTRIBUTES = {
     "audio_bass_threshold": "audio_bass_threshold",
     "audio_bass_adapt": "audio_bass_adapt",
     "audio_bass_release": "audio_bass_release",
+    "audio_noise_guard": "audio_noise_guard",
 }
 _TRUE_WORDS = ("1", "true", "yes", "on")
 _FALSE_WORDS = ("0", "false", "no", "off")
@@ -126,6 +129,10 @@ MODE_OFF = "off"
 MODES = (MODE_PREEMPT, MODE_BLEND, MODE_IDLE_ONLY, MODE_OFF)
 
 BLACK = (0, 0, 0)
+
+# Bass mode: the bar never goes darker than this while it is lit, so a
+# quiet hit is still a visible slam instead of a barely-there glow.
+BASS_BRIGHTNESS_FLOOR = 0.35
 
 # Bands below this level are treated as silence. Without the cut a hiss
 # floor keeps every LED dimly lit, so the strip shimmers instead of
@@ -492,7 +499,10 @@ def render_vu(num_leds, config, level, peak):
         # Silence must be black, not full brightness: the layer stays
         # latched for audio_release seconds after the last sound, and a
         # full-brightness frame there reads as a solid color flash.
-        brightness = clamp(level * 1.5, 0.0, 1.0)
+        # No gain on the level: any factor above ~1/0.67 clips at the top
+        # of a normal master's range, which froze the bar at full
+        # brightness and left the beat flash as the only motion.
+        brightness = level
         return [_scale(config.audio_solid_color, brightness)] * num_leds
 
     lit_count = level * num_leds
@@ -522,19 +532,34 @@ def render_vu(num_leds, config, level, peak):
 
 
 def render_bass(num_leds, config, level):
-    """Whole strip on/off with the bass (the "subwoofer" look).
+    """Whole-strip strobe with a *length* component (the "subwoofer" look).
 
-    Every LED shows the same colour, so the strip reads as one light that
-    slams on with the kick and blacks out between hits. ``level`` already
-    has the adaptive threshold applied by the monitor.
+    Two things change together with the hit, which is what makes it read as
+    impact rather than a dimmer:
+
+    * how many LEDs are lit (the bar fills up to ``level``), and
+    * how bright they are (35 % at the gate threshold, 100 % at full).
+
+    ``level`` already has the adaptive threshold and the noise guard applied
+    by the monitor, so a kick arrives here as a value near 1 and decays
+    exponentially between hits.
     """
     if num_leds <= 0:
         return []
     brightness = clamp(level, 0.0, 1.0)
     if brightness <= 0.0:
         return [BLACK] * num_leds
-    color = _scale(config.audio_solid_color, brightness)
-    return [color] * num_leds
+    scale = BASS_BRIGHTNESS_FLOOR + (1.0 - BASS_BRIGHTNESS_FLOOR) * brightness
+    color = _scale(config.audio_solid_color, scale)
+
+    lit = brightness * num_leds
+    last = num_leds - 1
+    frame = []
+    for index in range(num_leds):
+        position = _audio_position(index, num_leds, config.audio_direction)
+        fill = clamp(lit - position * last, 0.0, 1.0)
+        frame.append(_scale(color, fill) if fill > 0.0 else BLACK)
+    return frame
 
 
 # ---------------------------------------------------------------------------
@@ -594,6 +619,7 @@ class OverlayConfig(object):
         self.audio_bass_threshold = 0.25
         self.audio_bass_adapt = 5.0
         self.audio_bass_release = 0.12
+        self.audio_noise_guard = 1.0
 
         for key, value in values.items():
             if hasattr(self, key):
@@ -732,6 +758,9 @@ class OverlayConfig(object):
         config.audio_bass_release = _to_float(
             mapping.get("audio_bass_release"), config.audio_bass_release,
             0.02, 5.0)
+        config.audio_noise_guard = _to_float(
+            mapping.get("audio_noise_guard"), config.audio_noise_guard,
+            0.0, 1.0)
         return config
 
 
@@ -758,6 +787,7 @@ class _Layer(object):
         self.spectrum = []
         self.bass = 0.0
         self.bass_level = 0.0
+        self.clarity = 0.0
         self.beat = 0.0
         self.beat_at = None
         self.hue_phase = 0.0
@@ -783,6 +813,10 @@ class OverlayManager(object):
         self._states[STATE_AUDIO].release = self.config.audio_release
         self._config_listeners = []
         self._governing = GOVERNING_STEAM
+        # Most recent frame handed to the frame loop: the desktop preview
+        # shows this instead of rendering a second time, so the two can
+        # never disagree.
+        self._last_frame = None
         # Set when a suspend/shutdown animation finishes: the strip must
         # stay dark until something explicitly wakes it. Returning to the
         # cached Steam frame would relight it right as the machine sleeps.
@@ -858,6 +892,7 @@ class OverlayManager(object):
             "audio_bass_threshold": self.config.audio_bass_threshold,
             "audio_bass_adapt": self.config.audio_bass_adapt,
             "audio_bass_release": self.config.audio_bass_release,
+            "audio_noise_guard": self.config.audio_noise_guard,
         }
         current.update(accepted)
         validated = OverlayConfig.from_mapping(current)
@@ -1042,7 +1077,7 @@ class OverlayManager(object):
         return self._state_is_active(layer, now)
 
     def update_audio(self, level, peak=0.0, now=None, spectrum=None,
-                     beat=0.0, bass=None, bass_level=None):
+                     beat=0.0, bass=None, bass_level=None, clarity=None):
         """Feed one audio level sample; returns True while active."""
         now = self.now(now)
         layer = self._states[STATE_AUDIO]
@@ -1059,6 +1094,8 @@ class OverlayManager(object):
             layer.spectrum = [clamp(band, 0.0, 1.0) for band in spectrum]
         if bass_level is not None:
             layer.bass_level = clamp(bass_level, 0.0, 1.0)
+        if clarity is not None:
+            layer.clarity = clamp(clarity, 0.0, 1.0)
         # Advance the hue palette: a slow drift plus low-end energy, so a
         # bright low end visibly rotates the colour. The time-domain level
         # is used rather than the spectrum because the dB-mapped bands sit
@@ -1158,12 +1195,36 @@ class OverlayManager(object):
         return overlay
 
     def compose(self, now=None, fallback=None):
-        """Return the pixels to output for this instant.
+        """Return the pixels to output for this instant, and remember them.
 
         ``fallback`` is what to show when no overlay owns the strip. The
         effect renderers pass their own animated frame; the frame loop
         passes nothing so the last Steam frame is used.
         """
+        frame = self._compose(now, fallback)
+        self._last_frame = frame
+        return frame
+
+    def preview(self, now=None):
+        """What the strip is showing right now, for the desktop preview."""
+        audio = self._states[STATE_AUDIO]
+        frame = self._last_frame
+        return {
+            "ok": True,
+            "mode": self.config.mode,
+            "governing": self.governing(now),
+            "leds": self.num_leds,
+            "frame": [list(pixel) for pixel in frame] if frame else None,
+            "audio": {
+                "enabled": bool(self.config.audio_enabled),
+                "mode": self.config.audio_mode,
+                "active": self.active_layer(now) == STATE_AUDIO,
+                "level": round(audio.level, 3),
+                "bass": round(audio.bass, 3),
+            },
+        }
+
+    def _compose(self, now=None, fallback=None):
         now = self.now(now)
         layer = self._top_layer(now)
         if layer is not None and layer.kind == "event":

@@ -10,6 +10,7 @@ draw the strip the bridge would send.
 """
 
 import io
+import math
 import re
 import sys
 import unittest
@@ -22,6 +23,7 @@ sys.path.insert(0, str(ROOT / "bridge"))
 sys.path.insert(0, str(TOOLS))
 
 import led_audio_probe as probe  # noqa: E402
+import overlays  # noqa: E402
 import system_state  # noqa: E402
 
 
@@ -186,6 +188,93 @@ class DiagnosisTests(unittest.TestCase):
             lambda index: probe.demo_chunk(index * probe.CHUNK_SAMPLES),
             frames=60)
         self.assertIn("looks like real music", text)
+
+
+class PreviewFidelityTests(unittest.TestCase):
+    """What the probe draws must be the frame the bridge renders.
+
+    Each mode had its own way of drifting away from the strip (pre-AGC bands
+    for the spectrum, a hue phase stuck at zero, the raw beat value instead
+    of the decaying flash). Tuning against a lookalike teaches the wrong
+    reflexes, so the preview is pinned to the real renderer per mode.
+    """
+
+    MODES = ("gradient", "solid", "pulse", "spectrum", "bass")
+
+    def _run(self, mode, palette=None, frames=30, palette_sampler=None):
+        config = probe.OverlayConfig()
+        config.audio_mode = mode
+        if palette:
+            config.audio_palette = palette
+        clock = [0.0]
+        monitor = probe.build_monitor(config, clock=lambda: clock[0],
+                                      num_leds=17)
+        sampler = palette_sampler or (
+            lambda index: probe.demo_chunk(index * probe.CHUNK_SAMPLES))
+        pairs = []
+        for index in range(frames):
+            clock[0] = index * system_state.AUDIO_CHUNK_SECONDS
+            monitor._process(sampler(index))
+            # Snapshot both now: the layer keeps moving with every chunk.
+            pairs.append((probe.strip_frame(monitor, config, 17),
+                          self._expected(monitor, config)))
+        return config, monitor, clock, pairs
+
+    @staticmethod
+    def _expected(monitor, config, num_leds=17):
+        layer = monitor.overlays._states[overlays.STATE_AUDIO]
+        beat = 0.0
+        if layer.beat and layer.beat_at is not None:
+            elapsed = monitor.overlays.now() - layer.beat_at
+            if 0.0 <= elapsed <= 1.0:
+                beat = layer.beat * math.exp(-elapsed / 0.18)
+        if config.audio_mode == "spectrum":
+            frame = overlays.render_spectrum(
+                num_leds, config, monitor.analyser.smoothed, layer.hue_phase)
+        elif config.audio_mode == "bass":
+            return overlays.render_bass(num_leds, config, layer.bass)
+        else:
+            frame = overlays.render_vu(num_leds, config, layer.level,
+                                       layer.peak)
+        return overlays.apply_beat(frame, beat)
+
+    def test_every_mode_previews_the_bridge_frame(self):
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                for palette in (None, "hue", "ratio"):
+                    if palette and mode != "spectrum":
+                        continue
+                    config, monitor, clock, pairs = self._run(mode, palette)
+                    # The bass gate closes between hits, so only the
+                    # equality below applies to every chunk.
+                    self.assertTrue(
+                        any(frame != [(0, 0, 0)] * 17
+                            for frame, _ in pairs[3:]),
+                        "%s/%s never lit the strip" % (mode, palette))
+                    for index, (frame, expected) in enumerate(pairs[3:], 3):
+                        self.assertEqual(
+                            frame, expected,
+                            "%s/%s drifted at chunk %d"
+                            % (mode, palette, index))
+
+    def test_silence_is_black_in_every_mode(self):
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                _, _, _, pairs = self._run(
+                    mode, frames=20, palette_sampler=lambda index: [0] * 960)
+                self.assertEqual(pairs[-1][0], [(0, 0, 0)] * 17)
+
+    def test_hue_palette_keeps_rotating_on_a_steady_tone(self):
+        # A constant tone keeps every band static, so any colour change has
+        # to come from the hue phase the bridge advances itself.
+        def tone(index):
+            return [int(0.25 * 32767 * math.sin(
+                2 * math.pi * 220 * (index * 960 + sample)
+                / system_state.AUDIO_SAMPLE_RATE)) for sample in range(960)]
+
+        _, _, _, pairs = self._run("spectrum", "hue", frames=12,
+                                   palette_sampler=tone)
+        self.assertNotEqual(pairs[4][0], pairs[10][0])
 
 
 if __name__ == "__main__":

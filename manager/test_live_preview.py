@@ -8,6 +8,7 @@ Editing an audio setting in the manager has to reach the running service
 as one socket line, before anything is written to disk.
 """
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -15,7 +16,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from manager.steamos_wled_manager import audio_preview_command  # noqa: E402
+from manager.steamos_wled_manager import (  # noqa: E402
+    PreviewStrip,
+    audio_control_states,
+    audio_preview_command,
+    preview_colors,
+)
 
 
 class AudioPreviewCommandTests(unittest.TestCase):
@@ -40,6 +46,178 @@ class AudioPreviewCommandTests(unittest.TestCase):
     def test_empty_settings_is_rejected(self):
         with self.assertRaises(ValueError):
             audio_preview_command({"audio_mode": ""})
+
+
+class PreviewColorTests(unittest.TestCase):
+    """The strip widget is fed by a socket reply, so it must tolerate junk."""
+
+    def test_bridge_frame_becomes_tuples(self):
+        colors = preview_colors(
+            {"leds": 3, "frame": [[255, 0, 0], [0, 128, 255], [1, 2, 3]]})
+        self.assertEqual(colors, [(255, 0, 0), (0, 128, 255), (1, 2, 3)])
+
+    def test_channels_are_clamped(self):
+        colors = preview_colors({"frame": [[300, -5, 12]]})
+        self.assertEqual(colors, [(255, 0, 12)])
+
+    def test_missing_frame_uses_the_reported_length(self):
+        self.assertEqual(preview_colors({"leds": 8, "frame": None}),
+                         [(0, 0, 0)] * 8)
+        self.assertEqual(preview_colors({"ok": True}), [(0, 0, 0)] * 17)
+
+    def test_junk_falls_back_to_a_dark_strip(self):
+        self.assertEqual(preview_colors(None), [(0, 0, 0)] * 17)
+        self.assertEqual(preview_colors({"leds": "many"}), [(0, 0, 0)] * 17)
+        self.assertEqual(preview_colors({"frame": [["a", 1, 2]]}),
+                         [(0, 0, 0)])
+
+
+class PreviewStripTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import tkinter as tk
+            self.root = tk.Tk()
+        except Exception as exc:            # no display in CI
+            self.skipTest("tkinter unavailable: %s" % exc)
+        self.addCleanup(self.root.destroy)
+        self.root.withdraw()
+
+    def test_draws_one_rectangle_per_led(self):
+        strip = PreviewStrip(self.root, leds=8)
+        self.assertEqual(len(strip._items), 8)
+        strip.show_frame([(255, 0, 0)] * 8)
+        self.assertEqual(strip.itemcget(strip._items[0], "fill"), "#ff0000")
+
+    def test_rebuilds_when_the_led_count_changes(self):
+        strip = PreviewStrip(self.root, leds=8)
+        strip.show_frame([(0, 0, 255)] * 4)
+        self.assertEqual(len(strip._items), 4)
+        self.assertEqual(strip.itemcget(strip._items[-1], "fill"), "#0000ff")
+
+    def test_empty_frame_goes_dark(self):
+        strip = PreviewStrip(self.root, leds=4)
+        strip.show_frame([(9, 9, 9)] * 4)
+        strip.show_frame([])
+        self.assertEqual(strip.itemcget(strip._items[0], "fill"), "#000000")
+
+
+class PreviewPollTests(unittest.TestCase):
+    """The poll loop must turn a bridge reply into pixels, and stay quiet
+    when the service is not running."""
+
+    class FakeBox(object):
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+
+    class FakeSocket(object):
+        def __init__(self, reply=None, error=None):
+            self.reply = (b'{"ok": true, "leds": 1, "frame": [[0, 0, 0]]}'
+                          if reply is None else reply)
+            self.error = error
+            self.sent = []
+            self.closed = False
+
+        def sendto(self, payload, path):
+            if self.error is not None:
+                raise self.error
+            self.sent.append((payload, path))
+
+        def recvfrom(self, size):
+            return self.reply, "/run/steamos-wled/events.sock"
+
+        def close(self):
+            self.closed = True
+
+    def setUp(self):
+        import tkinter
+        from unittest import mock
+        from manager import steamos_wled_manager as manager_module
+
+        try:
+            tkinter.Tk().destroy()
+        except Exception as exc:
+            self.skipTest("tkinter unavailable: %s" % exc)
+        patches = (
+            mock.patch.object(manager_module, "messagebox", self.FakeBox()),
+            mock.patch.object(manager_module.Manager, "_load_current",
+                              lambda self: None),
+            mock.patch.object(manager_module.Manager, "_refresh_status",
+                              lambda self: None),
+        )
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.window = manager_module.Manager()
+        self.addCleanup(self.window.destroy)
+        self.addCleanup(self.window._preview_stop)
+
+    def test_a_reply_becomes_the_strip(self):
+        self.window._preview_socket = self.FakeSocket(json.dumps({
+            "ok": True, "leds": 3,
+            "frame": [[255, 0, 0], [0, 255, 0], [0, 0, 255]],
+        }).encode("utf-8"))
+        self.window._preview_poll()
+        strip = self.window.preview_strip
+        self.assertEqual(len(strip._items), 3)
+        fills = [strip.itemcget(item, "fill") for item in strip._items]
+        self.assertEqual(fills, ["#ff0000", "#00ff00", "#0000ff"])
+        self.assertEqual(self.window._preview_socket.sent[0][0], b"preview")
+
+    def test_a_dead_service_leaves_a_dark_strip(self):
+        self.window.preview_strip.show_frame([(255, 255, 255)] * 4)
+        self.window._preview_socket = self.FakeSocket(
+            error=OSError("no such file"))
+        self.window._preview_poll()
+        strip = self.window.preview_strip
+        self.assertEqual(strip.itemcget(strip._items[0], "fill"), "#000000")
+
+    def test_stop_cancels_the_timer_and_closes_the_socket(self):
+        sock = self.FakeSocket()
+        self.window._preview_socket = sock
+        self.window._preview_poll()
+        self.window._preview_stop()
+        self.assertIsNone(self.window._preview_socket)
+        self.assertIsNone(self.window._preview_job)
+        self.assertTrue(sock.closed)
+
+
+class AudioControlStateTests(unittest.TestCase):
+    """Greyed-out controls must match what the renderer actually reads."""
+
+    def test_gradient_and_solid_use_direction_but_not_spectrum_knobs(self):
+        for mode in ("gradient", "solid"):
+            with self.subTest(mode=mode):
+                states = audio_control_states(mode)
+                self.assertTrue(states["audio_direction"])
+                self.assertTrue(states["beat_flash"])
+                for key in ("audio_palette", "spectrum_agc",
+                            "spectrum_attack", "spectrum_release"):
+                    self.assertFalse(states[key], key)
+
+    def test_pulse_has_no_direction(self):
+        states = audio_control_states("pulse")
+        self.assertFalse(states["audio_direction"])
+        self.assertTrue(states["beat_flash"])
+        self.assertFalse(states["audio_palette"])
+
+    def test_spectrum_enables_every_knob(self):
+        states = audio_control_states("spectrum")
+        self.assertTrue(all(states.values()), states)
+
+    def test_bass_only_keeps_the_hold_time_and_direction(self):
+        states = audio_control_states("bass")
+        self.assertTrue(states["audio_mode"])
+        self.assertTrue(states["audio_release"])
+        # The bass bar fills from one end, so the direction matters again.
+        self.assertTrue(states["audio_direction"])
+        self.assertFalse(states["beat_flash"])
+        self.assertFalse(states["beat_sensitivity"])
+        self.assertFalse(states["audio_palette"])
+
+    def test_hold_time_always_applies(self):
+        for mode in ("gradient", "solid", "pulse", "spectrum", "bass"):
+            with self.subTest(mode=mode):
+                self.assertTrue(audio_control_states(mode)["audio_release"])
 
 
 if __name__ == "__main__":

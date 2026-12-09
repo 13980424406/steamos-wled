@@ -438,6 +438,14 @@ class TestRenderers(unittest.TestCase):
         loud = render_vu(4, config, 0.8, 0.8)
         self.assertLess(max(quiet[0]), max(loud[0]))
 
+    def test_pulse_mode_keeps_moving_at_the_top_of_the_range(self):
+        """A gain clipped everything above 0.67 and froze the bar."""
+        config = OverlayConfig()
+        config.audio_mode = "pulse"
+        softer = render_vu(4, config, 0.70, 0.70)
+        louder = render_vu(4, config, 0.95, 0.95)
+        self.assertLess(max(softer[0]), max(louder[0]))
+
 
 class TestSpectrumRendering(unittest.TestCase):
     def test_bands_map_left_to_right_and_stay_dark_when_quiet(self):
@@ -543,15 +551,40 @@ class TestSpectrumRendering(unittest.TestCase):
         self.assertAlmostEqual(slow, 0.003)
         self.assertGreater(fast, 0.04)
 
-    def test_bass_mode_lights_every_led_or_none(self):
+    def test_bass_mode_fills_and_brightens_together(self):
         config = OverlayConfig()
-        self.assertEqual(render_bass(4, config, 0.0), [(0, 0, 0)] * 4)
-        self.assertEqual(len(set(render_bass(4, config, 1.0))), 1)
-        self.assertEqual(render_bass(4, config, 1.0)[0],
-                         config.audio_solid_color)
-        half = render_bass(4, config, 0.5)[0]
-        self.assertLess(max(half), max(config.audio_solid_color))
-        self.assertGreater(max(half), 0)
+        self.assertEqual(render_bass(8, config, 0.0), [(0, 0, 0)] * 8)
+        full = render_bass(8, config, 1.0)
+        self.assertEqual(len(set(full)), 1)
+        self.assertEqual(full[0], config.audio_solid_color)
+
+        half = render_bass(8, config, 0.5)
+        lit = [pixel for pixel in half if pixel != (0, 0, 0)]
+        dark = [pixel for pixel in half if pixel == (0, 0, 0)]
+        self.assertTrue(lit and dark, half)
+        # More level => more LEDs and brighter LEDs, never just one of them.
+        self.assertGreater(len(lit), 3)
+        self.assertLess(len(lit), 8)
+        self.assertLess(max(max(p) for p in half),
+                        max(max(p) for p in full))
+        self.assertGreater(max(max(p) for p in half), 0)
+
+    def test_bass_mode_respects_the_bar_direction(self):
+        config = OverlayConfig()
+        config.audio_direction = "ltr"
+        left = render_bass(8, config, 0.4)
+        self.assertNotEqual(left[0], (0, 0, 0))
+        self.assertEqual(left[-1], (0, 0, 0))
+
+        config.audio_direction = "rtl"
+        right = render_bass(8, config, 0.4)
+        self.assertEqual(right[0], (0, 0, 0))
+        self.assertNotEqual(right[-1], (0, 0, 0))
+
+        config.audio_direction = "center"
+        centre = render_bass(8, config, 0.4)
+        self.assertNotEqual(centre[3], (0, 0, 0))
+        self.assertEqual(centre[0], (0, 0, 0))
 
     def test_bass_mode_uses_the_gate_not_the_vu_level(self):
         config = OverlayConfig()
@@ -710,6 +743,38 @@ class TestRoutedSenderIntegration(unittest.TestCase):
         self.sender.send_rgb([(0, 0, 200)] * 17)
         self.assertFalse(self.manager.blackout)
         self.assertEqual(self.fanout.frames[-1], [(0, 0, 200)] * 4)
+
+
+class TestPreviewPayload(unittest.TestCase):
+    """The desktop tool draws the frame the frame loop last sent."""
+
+    def test_reports_the_last_composed_frame(self):
+        manager = OverlayManager(4, OverlayConfig())
+        manager.set_base([(1, 2, 3)] * 4)
+        frame = manager.compose()
+        payload = manager.preview()
+        self.assertEqual(payload["frame"], [list(pixel) for pixel in frame])
+        self.assertEqual(payload["leds"], 4)
+        self.assertEqual(payload["governing"], "steam")
+
+    def test_reports_the_audio_layer(self):
+        config = OverlayConfig()
+        config.audio_enabled = True
+        manager = OverlayManager(4, config, clock=lambda: 0.0)
+        manager.update_audio(0.8, 0.9, now=0.0,
+                             spectrum=[0.5] * 16, bass=0.6)
+        manager.compose(now=0.0)
+        payload = manager.preview(now=0.0)
+        self.assertTrue(payload["audio"]["active"])
+        self.assertEqual(payload["audio"]["mode"], config.audio_mode)
+        self.assertAlmostEqual(payload["audio"]["level"], 0.8)
+        self.assertAlmostEqual(payload["audio"]["bass"], 0.6)
+
+    def test_a_dark_strip_is_reported_as_no_frame(self):
+        manager = OverlayManager(6, OverlayConfig())
+        payload = manager.preview()
+        self.assertIsNone(payload["frame"])
+        self.assertEqual(payload["leds"], 6)
 
 
 class TestOverlayTicker(unittest.TestCase):

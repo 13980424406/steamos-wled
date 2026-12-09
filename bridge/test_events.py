@@ -9,6 +9,7 @@ started here; what is tested is everything that decides *what* they do,
 which is where the bugs live.
 """
 
+import json
 import os
 import socket
 import tempfile
@@ -46,6 +47,7 @@ class TestParseCommand(unittest.TestCase):
     def test_control_commands(self):
         self.assertEqual(parse_command("clear"), {"action": "clear"})
         self.assertEqual(parse_command("status"), {"action": "status"})
+        self.assertEqual(parse_command("preview"), {"action": "preview"})
 
     def test_rejects_malformed_input(self):
         for text in ("", "   ", "explode", "notification 300,0,0",
@@ -150,6 +152,21 @@ class TestEventSocketServer(unittest.TestCase):
         reply = self._send("status", expect_reply=True)
         self.assertIn('"governing"', reply)
         self.assertIn('"mode"', reply)
+
+    def test_preview_replies_with_the_last_frame(self):
+        # The desktop manager draws this; a bound client is required
+        # because an unbound datagram socket cannot receive the answer.
+        self.manager.compose()
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(client.close)
+        client.bind("\0steamos-wled-test-%d" % os.getpid())
+        client.settimeout(2.0)
+        client.sendto(b"preview", self.path)
+        reply = json.loads(client.recvfrom(65536)[0].decode("utf-8"))
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["leds"], 8)
+        self.assertEqual(reply["frame"], [[10, 10, 10]] * 8)
+        self.assertIn("audio", reply)
 
 
 class TestRuntimeConfig(unittest.TestCase):

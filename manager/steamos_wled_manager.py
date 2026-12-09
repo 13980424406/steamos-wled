@@ -2,6 +2,7 @@
 """Desktop-mode settings application for steamos-wled."""
 
 import configparser
+import json
 import locale
 import os
 import shutil
@@ -53,6 +54,9 @@ ADMIN_HELPER = "/usr/local/libexec/steamos-wled-manager-admin"
 LAUNCHER = "/usr/local/bin/steam-steamos-wled"
 AUTOSTART_NAME = "steam-steamos-wled.desktop"
 EVENT_SOCKET = "/run/steamos-wled/events.sock"
+# The strip preview polls the bridge rather than reading the config: it
+# shows the composed frame (Steam, overlays, audio) as it is on the LEDs.
+PREVIEW_POLL_MS = 70
 DEFAULTS = {
     "output_mode": "wled",
     "wled_host": "",
@@ -91,6 +95,43 @@ OVERLAY_MODE_CODES = ("preempt", "blend", "idle_only", "off")
 AUDIO_MODE_CODES = ("gradient", "solid", "pulse", "spectrum", "bass")
 AUDIO_PALETTE_CODES = ("spectrum", "hue", "ratio")
 SPECTRUM_AGC_CODES = ("off", "normal", "vivid", "lazy")
+AUDIO_DIRECTION_CODES = ("ltr", "rtl", "center")
+
+# Which controls actually do something in each audio mode. Everything else
+# is greyed out in the manager so a setting cannot be tuned in vain:
+#   direction  - the bar has a direction (gradient/solid), the spectrum is
+#                laid out across the strip, and the bass bar fills from one
+#                end; only the pulsing bar is direction-less.
+#   palette/agc/attack/release - only the spectrum renderer reads them.
+#   beat flash - every mode except bass: there the gate itself is the pulse.
+NO_DIRECTION_MODES = ("pulse",)
+SPECTRUM_ONLY_KEYS = ("audio_palette", "spectrum_agc", "spectrum_attack",
+                      "spectrum_release")
+BEAT_MODE_EXCEPTIONS = ("bass",)
+
+
+def audio_control_states(mode):
+    """Return ``{control_key: enabled}`` for the audio settings of a mode.
+
+    Pure function so it can be tested without a display; the manager only
+    applies the result to widget states. The master switch is deliberately
+    not part of this: with the audio layer off everything is inert, but
+    greying the whole tab out would look broken instead of helpful.
+    """
+    spectrum = mode == "spectrum"
+    states = {
+        "audio_overlay": True,
+        "audio_mode": True,
+        # The hold time decides when the strip is handed back to Steam, so
+        # it applies to every mode.
+        "audio_release": True,
+        "audio_direction": mode not in NO_DIRECTION_MODES,
+        "beat_flash": mode not in BEAT_MODE_EXCEPTIONS,
+        "beat_sensitivity": mode not in BEAT_MODE_EXCEPTIONS,
+    }
+    for key in SPECTRUM_ONLY_KEYS:
+        states[key] = spectrum
+    return states
 AUDIO_DIRECTION_CODES = ("ltr", "rtl", "center")
 EXTRA_SETTINGS = (
     "overlay_mode", "overlay_blend",
@@ -136,6 +177,69 @@ def audio_preview_command(settings):
             raise ValueError("setting %s contains whitespace" % key)
         pairs.append("%s=%s" % (key, text))
     return "config " + " ".join(pairs)
+
+
+def preview_colors(payload, default_leds=17):
+    """RGB triples for the desktop strip preview, from a bridge reply.
+
+    A missing or malformed frame becomes a dark strip rather than an
+    exception inside the Tk event loop.
+    """
+    leds = default_leds
+    if isinstance(payload, dict):
+        reported = payload.get("leds")
+        if isinstance(reported, int) and 0 < reported <= 1024:
+            leds = reported
+        frame = payload.get("frame")
+        if frame:
+            colors = []
+            for pixel in frame:
+                try:
+                    channels = [int(value) for value in pixel][:3]
+                except (TypeError, ValueError):
+                    channels = []
+                if len(channels) != 3:
+                    channels = [0, 0, 0]
+                colors.append(tuple(min(255, max(0, value))
+                                    for value in channels))
+            return colors
+    return [(0, 0, 0)] * leds
+
+
+class PreviewStrip(tk.Canvas):
+    """The strip as the bridge is sending it, refreshed a few times a second."""
+
+    GAP = 2
+
+    def __init__(self, parent, leds=17, width=250, height=20):
+        super().__init__(parent, width=width, height=height,
+                         background="#0d0d0d", highlightthickness=0,
+                         borderwidth=0)
+        self._width = width
+        self._height = height
+        self._leds = 0
+        self._items = []
+        self.show_frame([(0, 0, 0)] * leds)
+
+    def show_frame(self, colors):
+        colors = list(colors) or [(0, 0, 0)] * max(self._leds, 1)
+        if len(colors) != self._leds:
+            self._build(len(colors))
+        for item, (red, green, blue) in zip(self._items, colors):
+            self.itemconfigure(
+                item, fill="#%02x%02x%02x" % (red, green, blue))
+
+    def _build(self, leds):
+        self.delete("all")
+        self._items = []
+        self._leds = leds
+        span = (self._width - self.GAP * (leds + 1)) / float(leds)
+        span = max(span, 1.0)
+        for index in range(leds):
+            left = self.GAP + index * (span + self.GAP)
+            self._items.append(self.create_rectangle(
+                left, 2, left + span, self._height - 2,
+                fill="#000000", width=0))
 
 
 def _decode_config_bytes(raw):
@@ -225,7 +329,12 @@ class Manager(tk.Tk):
         self._busy = False
         self._config_load_failed = False
         self._live_job = None
+        self._preview_job = None
+        self._preview_socket = None
         self._ready = False
+        # Style used for labels whose control is meaningless in the
+        # currently selected audio mode.
+        ttk.Style().configure("Muted.TLabel", foreground="#8a8a8a")
         self._build_ui()
         if self._language_preference_error is not None:
             messagebox.showwarning(
@@ -240,6 +349,8 @@ class Manager(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._load_current()
         self._refresh_status()
+        if self.preview_enabled.get():
+            self._preview_start()
 
     def _build_ui(self):
         outer = ttk.Frame(self, padding=16)
@@ -332,8 +443,21 @@ class Manager(tk.Tk):
         self._status_key = "status_checking"
         self._status_values = {}
         self.status = tk.StringVar()
-        ttk.Label(outer, textvariable=self.status).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(10, 10)
+        status_row = ttk.Frame(outer)
+        status_row.grid(row=4, column=0, columnspan=2, sticky="ew",
+                        pady=(10, 10))
+        self.preview_enabled = tk.BooleanVar(value=True)
+        self.preview_check = ttk.Checkbutton(
+            status_row, variable=self.preview_enabled,
+            command=self._preview_toggled)
+        self._add_text_widget("preview_label", self.preview_check)
+        self.preview_check.grid(row=0, column=0, sticky="w")
+        # Same row as the status text, so the preview costs no extra height
+        # in a window that already fills a 1280x800 desktop.
+        self.preview_strip = PreviewStrip(status_row, width=250)
+        self.preview_strip.grid(row=0, column=1, sticky="w", padx=(10, 12))
+        ttk.Label(status_row, textvariable=self.status).grid(
+            row=0, column=2, sticky="w"
         )
 
         buttons = ttk.Frame(outer)
@@ -451,7 +575,8 @@ class Manager(tk.Tk):
         self.audio_enabled_check = self._check(
             parent, row, "audio_overlay", self.audio_enabled,
             columnspan=3, pady=(10, 3))
-        self.audio_enabled_check.configure(command=self._schedule_live_preview)
+        self.audio_enabled_check.configure(
+            command=self._audio_overlay_toggled)
         row += 1
         self.audio_mode_combo = self._code_combo(
             parent, row, "audio_mode", self.audio_mode,
@@ -465,7 +590,8 @@ class Manager(tk.Tk):
         self.audio_direction_combo.bind(
             "<<ComboboxSelected>>", self._audio_direction_changed)
         row += 1
-        self._entry(parent, row, "audio_release", self.audio_release)
+        self.audio_release_entry = self._entry(
+            parent, row, "audio_release", self.audio_release)
         row += 1
         self.audio_palette_combo = self._code_combo(
             parent, row, "audio_palette", self.audio_palette,
@@ -479,16 +605,19 @@ class Manager(tk.Tk):
         self.audio_agc_combo.bind(
             "<<ComboboxSelected>>", self._audio_agc_changed)
         row += 1
-        self._entry(parent, row, "spectrum_attack", self.audio_attack)
+        self.audio_attack_entry = self._entry(
+            parent, row, "spectrum_attack", self.audio_attack)
         row += 1
-        self._entry(parent, row, "spectrum_release", self.audio_fall)
+        self.audio_fall_entry = self._entry(
+            parent, row, "spectrum_release", self.audio_fall)
         row += 1
         self.beat_flash_check = self._check(
             parent, row, "beat_flash", self.beat_enabled,
             columnspan=3, pady=(10, 3))
         self.beat_flash_check.configure(command=self._schedule_live_preview)
         row += 1
-        self._entry(parent, row, "beat_sensitivity", self.beat_sensitivity)
+        self.beat_sensitivity_entry = self._entry(
+            parent, row, "beat_sensitivity", self.beat_sensitivity)
         row += 1
         for variable in (self.audio_release, self.audio_attack,
                          self.audio_fall, self.beat_sensitivity):
@@ -569,10 +698,51 @@ class Manager(tk.Tk):
             ("preempt", "blend", "idle_only", "off"),
             "policy_", self._overlay_mode_value)
 
+    def _audio_control_widgets(self):
+        return {
+            "audio_overlay": self.audio_enabled_check,
+            "audio_mode": self.audio_mode_combo,
+            "audio_direction": self.audio_direction_combo,
+            "audio_release": self.audio_release_entry,
+            "audio_palette": self.audio_palette_combo,
+            "spectrum_agc": self.audio_agc_combo,
+            "spectrum_attack": self.audio_attack_entry,
+            "spectrum_release": self.audio_fall_entry,
+            "beat_flash": self.beat_flash_check,
+            "beat_sensitivity": self.beat_sensitivity_entry,
+        }
+
+    def _apply_audio_control_states(self):
+        """Grey out the audio settings the current mode does not read.
+
+        Tuning a control that has no effect is worse than not seeing it, so
+        the irrelevant ones are disabled instead of silently ignored.
+        """
+        widgets = self._audio_control_widgets()
+        states = audio_control_states(self._audio_mode_value)
+        for key, widget in widgets.items():
+            enabled = states.get(key, True)
+            if isinstance(widget, ttk.Combobox):
+                widget.configure(state="readonly" if enabled else "disabled")
+            elif isinstance(widget, ttk.Checkbutton):
+                widget.configure(state="normal" if enabled else "disabled")
+            else:
+                widget.configure(state="normal" if enabled else "disabled")
+            label = self._text_widgets.get(key)
+            if isinstance(label, ttk.Label):
+                # ttk labels have no -foreground; use a muted style.
+                label.configure(style="TLabel" if enabled
+                                else "Muted.TLabel")
+
     def _audio_mode_changed(self, _event=None):
         self._audio_mode_value = self._code_from_label(
             self.audio_mode, AUDIO_MODE_CODES,
             "audio_", self._audio_mode_value)
+        self._apply_audio_control_states()
+        self._schedule_live_preview()
+
+    def _audio_overlay_toggled(self):
+        self._apply_audio_control_states()
         self._schedule_live_preview()
 
     def _audio_direction_changed(self, _event=None):
@@ -863,6 +1033,7 @@ class Manager(tk.Tk):
             self.save_button.configure(state="disabled")
         if self.has_autostart:
             self.autostart.set(_autostart_enabled())
+        self._apply_audio_control_states()
         self._ready = True
 
     def _refresh_status(self):
@@ -944,7 +1115,60 @@ class Manager(tk.Tk):
             state="disabled" if busy else "readonly"
         )
 
+    def _preview_toggled(self):
+        if self.preview_enabled.get():
+            self._preview_start()
+        else:
+            self._preview_stop()
+
+    def _preview_start(self):
+        """Bind a datagram address so the bridge can answer ``preview``."""
+        if self._preview_socket is not None:
+            return
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            # Abstract name: no file to clean up, and unique per manager.
+            sock.bind("\0steamos-wled-preview-%d" % os.getpid())
+            sock.settimeout(0.05)
+        except (OSError, AttributeError):
+            self.preview_strip.show_frame([])
+            return
+        self._preview_socket = sock
+        self._preview_poll()
+
+    def _preview_stop(self):
+        if self._preview_job is not None:
+            try:
+                self.after_cancel(self._preview_job)
+            except Exception:
+                pass
+            self._preview_job = None
+        if self._preview_socket is not None:
+            try:
+                self._preview_socket.close()
+            except OSError:
+                pass
+            self._preview_socket = None
+
+    def _preview_poll(self):
+        self._preview_job = None
+        sock = self._preview_socket
+        if sock is None:
+            return
+        try:
+            sock.sendto(b"preview", EVENT_SOCKET)
+            payload, _address = sock.recvfrom(65536)
+            reply = json.loads(payload.decode("utf-8"))
+        except (OSError, ValueError):
+            # Bridge stopped (or never started): keep the widget quiet
+            # instead of raising inside the Tk loop.
+            self.preview_strip.show_frame([])
+        else:
+            self.preview_strip.show_frame(preview_colors(reply))
+        self._preview_job = self.after(PREVIEW_POLL_MS, self._preview_poll)
+
     def _close(self):
+        self._preview_stop()
         if not self._busy:
             self.destroy()
 

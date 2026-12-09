@@ -80,7 +80,7 @@ def parse_command(text):
         return None
     action = parts[0].lower()
 
-    if action in ("clear", "status", "ping"):
+    if action in ("clear", "status", "ping", "preview"):
         return {"action": action}
 
     if action == "config":
@@ -268,6 +268,12 @@ class EventSocketServer(object):
             return
         if action == "ping":
             self._reply(address, {"ok": True})
+            return
+        if action == "preview":
+            # The desktop manager polls this to draw the strip it cannot
+            # see; the frame is the one the frame loop last sent, so the
+            # preview cannot drift away from the LEDs.
+            self._reply(address, self.overlays.preview())
             return
         if action == "config":
             if self._on_config is None:

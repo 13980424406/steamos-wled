@@ -13,11 +13,14 @@ Decky plugin or a desktop shortcut to an achievement flash.
     python3 tools/led_event.py suspend
     python3 tools/led_event.py status
     python3 tools/led_event.py clear
+    python3 tools/led_event.py preview
     python3 tools/led_event.py config audio_mode=spectrum beat_sensitivity=1.6
 
 ``config`` applies audio settings to a running bridge immediately, which
 is what the desktop manager uses while a setting is being auditioned; it
-never touches /etc/steamos-wled.conf.
+never touches /etc/steamos-wled.conf. ``preview`` prints the frame the
+bridge last sent to the strip, as JSON (this is what the manager's live
+strip widget polls).
 """
 
 import argparse
@@ -26,7 +29,7 @@ import sys
 
 DEFAULT_SOCKET = "/run/steamos-wled/events.sock"
 EVENTS = ("boot", "shutdown", "suspend", "resume", "achievement",
-          "notification", "clear", "status", "config")
+          "notification", "clear", "status", "config", "preview")
 
 
 def main(argv=None):
@@ -81,7 +84,7 @@ def main(argv=None):
     try:
         client.settimeout(1.5)
         client.sendto(message.encode("utf-8"), args.socket)
-        if args.event in ("status", "ping", "config"):
+        if args.event in ("status", "ping", "config", "preview"):
             try:
                 print(client.recvfrom(4096)[0].decode("utf-8", "replace"))
             except socket.timeout:

@@ -24,32 +24,19 @@ import math
 import random
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "bridge"))
 
 import system_state  # noqa: E402
-from overlays import (  # noqa: E402
-    OverlayConfig,
-    apply_beat,
-    render_bass,
-    render_spectrum,
-    render_vu,
-)
+from overlays import BLACK, OverlayConfig, OverlayManager  # noqa: E402
 
 METER_BLOCKS = " .:-=+*#%@"
 MINIMUM_DB_SPAN = 6.0
 CHUNK_SAMPLES = int(system_state.AUDIO_SAMPLE_RATE
                     * system_state.AUDIO_CHUNK_SECONDS)
-
-
-class NullOverlays(object):
-    """Stands in for the overlay manager: the probe only wants the analysis."""
-
-    def update_audio(self, level, peak=0.0, now=None, spectrum=None,
-                     beat=0.0, bass=None, bass_level=None):
-        pass
 
 
 def level_meter(level, width=20):
@@ -190,9 +177,16 @@ def load_config(path):
     return OverlayConfig.from_mapping(mapping)
 
 
-def build_monitor(config, clock=None):
+def build_monitor(config, clock=None, num_leds=17):
+    # The real overlay manager, not a stand-in: the preview has to come from
+    # the same renderer (and the same hue phase, beat envelope and release
+    # timing) as the strip, or tuning against it teaches the wrong reflexes.
+    overlays = OverlayManager(num_leds, config, clock=clock or time.monotonic)
+    # ``audio_enabled`` is the saved on/off switch; a probe that showed a
+    # black strip because the feature is off would be useless for tuning it.
+    config.audio_enabled = True
     return system_state.AudioMonitor(
-        NullOverlays(),
+        overlays,
         detect=lambda: "probe",
         spectrum=(config.audio_mode in ("spectrum", "bass")
                   or config.beat_flash),
@@ -206,20 +200,25 @@ def build_monitor(config, clock=None):
         bass_threshold=config.audio_bass_threshold,
         bass_adapt=config.audio_bass_adapt,
         bass_release=config.audio_bass_release,
+        noise_guard=config.audio_noise_guard,
         clock=clock,
     )
 
 
+def strip_frame(monitor, config, num_leds):
+    """The frame the bridge would send for the chunk just analysed."""
+    frame = monitor.overlays.compose()
+    if frame is None:
+        # No layer owns the strip: the bridge shows the last Steam frame,
+        # and the probe has no Steam frame to show.
+        return [BLACK] * max(num_leds, 0)
+    return frame
+
+
 def describe(monitor, config, num_leds):
-    bands = monitor.analyser.raw if monitor.analyser else None
-    if config.audio_mode == "bass":
-        frame = render_bass(num_leds, config, monitor.bass)
-    elif config.audio_mode == "spectrum" and bands:
-        frame = render_spectrum(num_leds, config, bands)
-    else:
-        frame = render_vu(num_leds, config, monitor.level, monitor.peak)
-    if monitor.last_beat > 0:
-        frame = apply_beat(frame, monitor.last_beat)
+    # Post-AGC, smoothed bands: what ``update_audio`` actually receives.
+    bands = monitor.analyser.smoothed if monitor.analyser else None
+    frame = strip_frame(monitor, config, num_leds)
     line = "%s %s %s" % (level_meter(monitor.level), band_meter(bands),
                          strip_meter(frame))
     if config.audio_mode == "bass":
@@ -373,7 +372,7 @@ def main(argv=None):
     # clock; a real one would put every hit inside the refractory period.
     tempo = [0.0]
     clock = (lambda: tempo[0]) if args.demo else None
-    monitor = build_monitor(config, clock=clock)
+    monitor = build_monitor(config, clock=clock, num_leds=args.leds)
 
     print(header(config, args.demo))
     chunks = demo_chunks() if args.demo else live_chunks(record=args.record)

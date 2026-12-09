@@ -134,7 +134,7 @@ class FakeOverlays(object):
         self.temperatures.append(celsius)
 
     def update_audio(self, level, peak=0.0, now=None, spectrum=None,
-                     beat=0.0, bass=None, bass_level=None):
+                     beat=0.0, bass=None, bass_level=None, clarity=None):
         self.audio.append((level, peak, spectrum))
         self.beats.append(beat)
         self.bass.append(bass)
@@ -509,6 +509,33 @@ class TestBeatDetection(unittest.TestCase):
                                detect=lambda: None, bass_adapt=0.0)
         self.stream(monitor, 250, 28000)
         self.assertGreater(monitor.bass, 0.8)
+
+    def test_noise_guard_can_be_disabled(self):
+        """Escape hatch for a DJ set played over a loud noise bed."""
+        rng = random.Random(3)
+        pink = [0.0]
+
+        def chunks():
+            for _ in range(60):
+                chunk = []
+                for _ in range(960):
+                    pink[0] = 0.98 * pink[0] + 0.20 * rng.uniform(-1, 1)
+                    chunk.append(int(max(-1.0, min(1.0, pink[0] * 2.5)) * 32767))
+                yield chunk
+
+        guarded = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None)
+        for chunk in chunks():
+            guarded._process(chunk)
+        self.assertLess(max(guarded.overlays.beats), 0.01)
+
+        rng = random.Random(3)
+        pink = [0.0]
+        open_monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                                    detect=lambda: None, noise_guard=0.0)
+        for chunk in chunks():
+            open_monitor._process(chunk)
+        self.assertGreater(max(open_monitor.overlays.beats), 0.0)
 
     def test_noise_does_not_open_the_bass_gate(self):
         """Rain, a fan, a white-noise app: broadband, so nothing may light.

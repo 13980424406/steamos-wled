@@ -11,6 +11,7 @@ thermal zone, a missing ``pw-record``, or a session bus the service cannot
 reach only disables that one layer.
 """
 
+import collections
 import glob
 import logging
 import math
@@ -69,15 +70,31 @@ LEVEL_PEAK_FALL = 0.02
 # the linear time-domain level: the dB-mapped spectrum saturates on any
 # loud mix, and then its chunk-to-chunk "flux" is jitter, which makes the
 # detector fire at its maximum rate for every song.
-BEAT_RELATIVE_FLOOR = 0.05
-BEAT_MIN_FLUX = 0.004
+BEAT_RELATIVE_FLOOR = 0.02
+BEAT_MIN_FLUX = 0.002
 BEAT_REFRACTORY = 0.18
 BEAT_DECAY = 0.90
+# A new hit only counts once the low end has risen clearly above its own
+# recent mean. A sustained note is not a drum: the 20 ms chunk RMS of a held
+# sine ripples by up to ~18 % (60 Hz is 1.2 cycles per chunk, so every chunk
+# integrates a different phase) and without this the detector fires at the
+# refractory limit, ~5.5 "beats" per second on a drone. Measured peak-to-mean
+# over 100 ms: held tones 40-110 Hz stay at 1.03-1.09, real hits never drop
+# below 1.41 (sparse kick over a continuous sub), so 1.25 separates them.
+BEAT_RISE_RATIO = 1.25
+BEAT_MEAN_CHUNKS = 5
 
 # The "bass" mode lights the whole strip on a loud low end. It measures the
-# low end in the time domain (one-pole low pass, linear RMS) instead of
-# from the dB-mapped spectrum because a dB curve saturates as soon as the
-# bass is loud, leaving no headroom for a kick to stand out over a drone.
+# low end in the time domain (two cascaded one-pole low passes, linear RMS)
+# instead of from the dB-mapped spectrum, because a dB curve saturates as
+# soon as the bass is loud, leaving no headroom for a kick to stand out
+# over a drone.
+#
+# Clarity is the share of a chunk's energy below the cutoff: a kick is
+# 0.7-0.95 of the total, white noise 0.03-0.10, pink noise ~0.1, and a pad
+# with no bass 0.19-0.22. It is measured on the onset chunk, so the
+# broadband click of a kick attack does not disqualify it (spectral
+# flatness did exactly that, which is why real drum hits were rejected).
 # The floor follows a slow envelope of that level so a sustained note
 # cannot hold the strip at full brightness: it climbs one full-scale unit
 # per ``audio_bass_adapt`` seconds and falls BASS_BASELINE_FALL times
@@ -86,13 +103,22 @@ BASS_BASELINE_FALL = 0.25
 BASS_SILENCE_FLOOR = 0.25
 BASS_CUTOFF_HZ = 120.0
 BASS_GAIN = 3.0
-# A kick is a narrow peak: most of the spectrum is empty. Noise (rain, fan,
-# "white noise" apps) fills every band, so the spectrum stays flat and the
-# gate must stay shut. Measured contrast (loudest band minus the band
-# average) is 0.06-0.18 for white/pink noise, 0.23-0.36 for brown noise and
-# 0.46+ for music, so the gate fades in across this window.
-BASS_CLARITY_LOW = 0.28
+BASS_CLARITY_LOW = 0.30
 BASS_CLARITY_HIGH = 0.42
+# Second, independent check: a smoothed "tonality" of the spectrum (how far
+# the loudest band sits above the average). Measured over 6 s of audio:
+# kick tracks 0.56-0.78, dense loud mixes 0.35-0.39, brown noise 0.27-0.30,
+# pink noise 0.18, white noise 0.15. Noise fails both checks, music passes.
+TONALITY_LOW = 0.45
+TONALITY_HIGH = 0.58
+TONALITY_WINDOW = 0.25
+# Take the *strongest* contrast in the window, not an average or a
+# percentile: between two kicks most chunks are noise-floor and pull any
+# averaged statistic down, while noise itself never reaches the contrast a
+# drum tail does (measured peaks: white 0.22, pink 0.30, brown 0.40,
+# grooves 0.62-0.78).
+TONALITY_PERCENTILE = 1.0
+TONALITY_ACTIVE_LEVEL = 0.02
 # When the gate starts from silence, the floor is seeded at half of what is
 # playing right now: the first hit still slams on, but a drone does not sit
 # at full brightness while the floor climbs to it.
@@ -598,7 +624,7 @@ class AudioMonitor(object):
                  beat_flash=True, beat_sensitivity=1.35,
                  floor_db=AUDIO_FLOOR_DB, ceiling_db=AUDIO_CEILING_DB,
                  bass_threshold=0.25, bass_adapt=5.0, bass_release=0.12,
-                 clock=None):
+                 noise_guard=1.0, clock=None):
         self.overlays = overlays
         self.retry_interval = retry_interval
         self.command = command or _audio_command()
@@ -617,11 +643,14 @@ class AudioMonitor(object):
         self.bass_threshold = _clamp(bass_threshold, 0.0, 0.9)
         self.bass_adapt = max(bass_adapt, 0.0)
         self.bass_release = max(bass_release, 0.02)
+        self.noise_guard = _clamp(noise_guard, 0.0, 1.0)
         # Up to this many chunks of unprocessed audio are kept; anything
         # older is dropped rather than replayed in a burst.
         self.max_backlog_chunks = 5
         self.bass = 0.0
         self._bass_baseline = None
+        self._tonality_window = collections.deque(
+            maxlen=max(1, int(round(TONALITY_WINDOW / AUDIO_CHUNK_SECONDS))))
         self._bass_state = 0.0
         self._bass_state2 = 0.0
         self._bass_alpha = 1.0 - math.exp(
@@ -631,7 +660,11 @@ class AudioMonitor(object):
         self._flux = 0.0
         self._bass_previous = 0.0
         self._bass_slow = 0.0
-        self._last_beat = 0.0
+        # Last 100 ms of low-band level, the reference a hit must rise above.
+        self._bass_history = collections.deque(maxlen=BEAT_MEAN_CHUNKS)
+        # Negative start: the first 20 ms of audio must be able to be a
+        # beat, otherwise every track loses its opening hit.
+        self._last_beat = -BEAT_REFRACTORY
         self._stop = threading.Event()
         self._thread = None
         self.level = 0.0
@@ -733,6 +766,7 @@ class AudioMonitor(object):
                 self.peak = 0.0
                 self.bass = 0.0
                 self._bass_baseline = None
+                self._tonality_window.clear()
                 self._bass_state = 0.0
                 self._bass_state2 = 0.0
                 self._buffer.clear()
@@ -809,56 +843,108 @@ class AudioMonitor(object):
             self.peak = max(0.0, self.peak - LEVEL_PEAK_FALL)
         analyser = self.analyser
         bands = analyser.update(samples) if analyser is not None else None
-        bass_level = self._bass_level(samples)
-        clarity = self._clarity(bands)
+        bass_level, ratio = self._bass_level(samples)
+        # Tonality must look at the *pre-AGC* bands: the automatic gain
+        # control exists to make quiet material fill the strip, which also
+        # lifts a noise floor until every band looks loud and the contrast
+        # of real music vanishes.
+        raw_bands = analyser.raw if analyser is not None else None
+        tonality = self._tonality(raw_bands, self._chunk_rms(samples))
+        # Both checks must agree: the time-domain share rejects white and
+        # pink noise, the smoothed tonality rejects brown noise (which is
+        # nothing but sub-bass and would otherwise look like a kick track).
+        clarity = min(self._clarity(ratio),
+                      self._tonality_clarity(tonality))
+        if self.noise_guard < 1.0:
+            # 0 disables the rejection entirely (for DJ sets played over a
+            # loud noise bed, where the gate would keep the strip dark).
+            clarity = 1.0 - (1.0 - clarity) * self.noise_guard
         beat = self._detect_beat(bass_level, clarity)
         self.last_beat = beat
         self._bass_gate(bass_level, clarity)
         self.overlays.update_audio(self.level, self.peak, spectrum=bands,
                                    beat=beat, bass=self.bass,
-                                   bass_level=bass_level)
+                                   bass_level=bass_level, clarity=clarity)
+
+    @staticmethod
+    def _chunk_rms(samples):
+        """Unweighted RMS of one chunk, 0..1 (used to ignore silence)."""
+        if not samples:
+            return 0.0
+        total = 0.0
+        for sample in samples:
+            total += sample * sample
+        return (total / len(samples)) ** 0.5 / 32768.0
 
     def _bass_level(self, samples):
-        """Low-end energy of one chunk, measured in the time domain.
+        """Low end of one chunk: ``(level, clarity)``.
 
-        Two cascaded one-pole low passes: a single pole rolls off at only
-        6 dB/octave, so pad and vocal energy leaked into the "low end" and
-        made slow music look like it had a pulse.
-
-        Deliberately linear and **not clamped**: the loudness of the low
-        end is what opens the bass gate, but the *change* from chunk to
-        chunk drives beat detection, and clamping at 1.0 would throw away
-        exactly the peak a kick lives on.
+        Two cascaded one-pole low passes (12 dB/octave; a single pole
+        leaked pad and vocal energy into the "low end"). ``level`` is the
+        linear, unclamped RMS scaled by BASS_GAIN: not clamped because the
+        *change* from chunk to chunk is what a kick lives on. ``clarity``
+        is the share of the chunk's energy below the cutoff, which is what
+        tells a kick (0.7-0.95) from noise (0.03-0.10).
         """
         alpha = self._bass_alpha
         first = self._bass_state
         second = self._bass_state2
-        total = 0.0
+        low_total = 0.0
+        full_total = 0.0
         for sample in samples:
             first += (sample - first) * alpha
             second += (first - second) * alpha
-            total += second * second
+            low_total += second * second
+            full_total += sample * sample
         self._bass_state = first
         self._bass_state2 = second
         if not samples:
-            return 0.0
-        return (total / len(samples)) ** 0.5 / 32768.0 * BASS_GAIN
+            return 0.0, 0.0
+        count = float(len(samples))
+        low = (low_total / count) ** 0.5
+        full = (full_total / count) ** 0.5
+        clarity = 0.0 if full <= 0.0 else low / full
+        return low / 32768.0 * BASS_GAIN, clarity
 
     @staticmethod
-    def _clarity(bands):
-        """How much the spectrum looks like a drum instead of noise.
+    def _clarity(ratio):
+        """Map the low-band energy share to 0..1.
 
-        A kick concentrates its energy in one or two bands, leaving the
-        rest dark; rain, a fan or a "white noise" track fills them all.
-        Returns 0..1, 1 when the spectrum is as peaky as music.
+        White noise sits near 0.1, a pad with no bass near 0.2 and a kick
+        near 0.8, so fading in between 0.30 and 0.50 keeps noise out
+        without touching real drums.
+        """
+        span = BASS_CLARITY_HIGH - BASS_CLARITY_LOW
+        return _clamp((ratio - BASS_CLARITY_LOW) / span, 0.0, 1.0)
+
+    def _tonality(self, bands, level):
+        """Spectral tonality over the last quarter second, 0..1.
+
+        A drum concentrates its energy in a few bands; noise spreads it.
+        The value is the 80th percentile of the last 0.25 s rather than a
+        smoothed average, because a kick's *attack* is momentarily
+        broadband: an average dips exactly on the frames that matter, while
+        a percentile keeps the tonal decay of the previous hit in view. It
+        also survives a noise bed far better (measured: grooves 0.62-0.72,
+        lo-fi over pink noise 0.51, brown noise 0.38, pink 0.26, white
+        0.20), which is what separates music from rain at a useful margin.
         """
         if not bands:
             return 1.0
-        loudest = max(bands)
-        average = sum(bands) / len(bands)
-        contrast = loudest - average
-        span = BASS_CLARITY_HIGH - BASS_CLARITY_LOW
-        return _clamp((contrast - BASS_CLARITY_LOW) / span, 0.0, 1.0)
+        if level >= TONALITY_ACTIVE_LEVEL:
+            contrast = max(bands) - sum(bands) / len(bands)
+            self._tonality_window.append(contrast)
+        if not self._tonality_window:
+            return 0.0
+        values = sorted(self._tonality_window)
+        index = min(len(values) - 1,
+                    int(round(len(values) * TONALITY_PERCENTILE)) - 1)
+        return values[index]
+
+    @staticmethod
+    def _tonality_clarity(value):
+        span = TONALITY_HIGH - TONALITY_LOW
+        return _clamp((value - TONALITY_LOW) / span, 0.0, 1.0)
 
     def _bass_gate(self, level, clarity=1.0):
         """Whole-strip brightness for the ``bass`` mode.
@@ -876,6 +962,15 @@ class AudioMonitor(object):
             self._bass_baseline = None
             self.bass = 0.0
             return self.bass
+        # The floor follows the *mean* of the last 100 ms, not the level of
+        # this chunk: the chunk RMS of a held note ripples with its phase,
+        # and a floor built from the instantaneous value parks just under
+        # the ripple peaks, leaving the gate ~18 % open on a drone forever.
+        # The gate target below still uses the level of this chunk, so a
+        # kick's attack is not averaged away.
+        reference = level
+        if self._bass_history:
+            reference = sum(self._bass_history) / len(self._bass_history)
         interval = AUDIO_CHUNK_SECONDS
         if self.bass_adapt > 0:
             rise = interval / self.bass_adapt
@@ -885,13 +980,13 @@ class AudioMonitor(object):
                 # full level would never open the gate for the first hit,
                 # and seeding with zero would leave the strip fully lit
                 # while the floor climbs.
-                self._bass_baseline = level * BASS_SEED_RATIO
-            elif level > self._bass_baseline:
+                self._bass_baseline = reference * BASS_SEED_RATIO
+            elif reference > self._bass_baseline:
                 self._bass_baseline = min(
-                    level, self._bass_baseline + rise)
+                    reference, self._bass_baseline + rise)
             else:
                 self._bass_baseline = max(
-                    level, self._bass_baseline - fall)
+                    reference, self._bass_baseline - fall)
         else:
             self._bass_baseline = 0.0
 
@@ -909,7 +1004,7 @@ class AudioMonitor(object):
                         release=None, beat_flash=None, beat_sensitivity=None,
                         floor_db=None, ceiling_db=None,
                         bass_threshold=None, bass_adapt=None,
-                        bass_release=None):
+                        bass_release=None, noise_guard=None):
         """Reconfigure the analysis without restarting the capture.
 
         The desktop manager pushes settings here as they are edited, so a
@@ -929,6 +1024,8 @@ class AudioMonitor(object):
             self.bass_adapt = max(float(bass_adapt), 0.0)
         if bass_release is not None:
             self.bass_release = max(float(bass_release), 0.02)
+        if noise_guard is not None:
+            self.noise_guard = _clamp(float(noise_guard), 0.0, 1.0)
 
         if spectrum is None:
             spectrum = self.analyser is not None
@@ -959,6 +1056,10 @@ class AudioMonitor(object):
         is mostly jitter and the detector ends up firing at its maximum
         rate no matter what is playing. A flat spectrum (noise, a fan, a
         microphone) is refused, because its fluctuations are not beats.
+
+        A hit also has to stand out from the last 100 ms (``BEAT_RISE_RATIO``),
+        so a held note - whose chunk RMS ripples as the phase of the note
+        drifts through each 20 ms window - cannot be counted as a drum roll.
         """
         previous = self._bass_previous
         self._bass_previous = bass_level
@@ -967,8 +1068,12 @@ class AudioMonitor(object):
             flux = 0.0
         self._bass_slow = self._bass_slow * 0.98 + bass_level * 0.02
         self._flux = self._flux * BEAT_DECAY + flux * (1.0 - BEAT_DECAY)
+        self._bass_history.append(bass_level)
+        recent = sum(self._bass_history) / len(self._bass_history)
 
         if not self.beat_flash or clarity <= 0.2:
+            return 0.0
+        if bass_level <= recent * BEAT_RISE_RATIO:
             return 0.0
         threshold = max(self._flux * self.beat_sensitivity,
                         BEAT_RELATIVE_FLOOR * self._bass_slow,

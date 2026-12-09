@@ -35,7 +35,8 @@ jobs:
             manager.test_discovery manager.test_live_preview
           python3 -m py_compile \
             manager/i18n.py manager/admin_helper.py manager/discovery.py \
-            manager/steamos_wled_manager.py tools/led_audio_probe.py
+            manager/steamos_wled_manager.py tools/led_audio_probe.py \
+            tools/beat_accuracy.py tools/led_event.py
 
   package-smoke:
     runs-on: ubuntu-latest
