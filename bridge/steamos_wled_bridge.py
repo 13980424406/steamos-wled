@@ -408,12 +408,39 @@ class WLEDSender:
     DEFAULT_PORT = 21324
     MAX_LEDS_PER_PACKET = 489
 
-    def __init__(self, host: str, port: int = DEFAULT_PORT):
+    def __init__(self, host: str, port: int = DEFAULT_PORT,
+                 strip_length: int = 0, length_probe=None):
         self.addr = (host, port)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # WLED keeps whatever its own effect left on LEDs our packets do
+        # not cover: with `num_leds` smaller than the real strip, the tail
+        # lights up at random with the effect's animation while the rest of
+        # the strip shows our frame. Padding the frame with black up to the
+        # length WLED reports switches those LEDs off explicitly. The count
+        # is asked for once, on the first frame, so start-up never waits on
+        # the network.
+        self.strip_length = strip_length
+        self._length_probe = length_probe
+        self._length_known = bool(strip_length) or length_probe is None
+
+    def _refresh_length(self):
+        if self._length_known:
+            return
+        self._length_known = True
+        try:
+            self.strip_length = self._length_probe() or 0
+        except Exception:
+            self.strip_length = 0
+        if self.strip_length:
+            log.info("WLED reports %d LEDs; the tail will be kept dark",
+                     self.strip_length)
 
     def send_rgb(self, rgb: list, start: int = 0):
         """rgb: list of (r, g, b) tuples."""
+        self._refresh_length()
+        rgb = list(rgb)
+        if self.strip_length and len(rgb) < self.strip_length:
+            rgb.extend([(0, 0, 0)] * (self.strip_length - len(rgb)))
         for offset in range(0, len(rgb), self.MAX_LEDS_PER_PACKET):
             chunk = rgb[offset:offset + self.MAX_LEDS_PER_PACKET]
             idx = start + offset
@@ -434,6 +461,39 @@ class WLEDSender:
 
     def close(self):
         self.sock.close()
+
+
+def wled_led_count_from_info(info):
+    """LED count from a WLED ``/json/info`` payload, or None."""
+    try:
+        count = int(info["leds"]["count"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return count if 0 < count <= 4096 else None
+
+
+def query_wled_led_count(host, port=WLEDSender.DEFAULT_PORT, timeout=1.5):
+    """Ask the WLED device how many LEDs it drives.
+
+    Used to pad frames with black: LEDs the strip has but ``num_leds`` does
+    not cover keep showing WLED's own effect, which looks like random LEDs
+    lighting up while everything else shows our frame. Any failure just
+    means "unknown" and no padding.
+    """
+    import urllib.request
+
+    url = "http://%s:%d/json/info" % (host, port)
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            payload = response.read()
+    except Exception:
+        return None
+    try:
+        import json
+        return wled_led_count_from_info(json.loads(payload.decode(
+            "utf-8", "replace")))
+    except ValueError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -947,7 +1007,10 @@ def build_outputs(output_mode: str, wled_host: str, wled_port: int,
     outputs = []
     if output_mode in ("wled", "both"):
         if wled_host:
-            output = build("wled", lambda: WLEDSender(wled_host, wled_port))
+            output = build("wled", lambda: WLEDSender(
+                wled_host, wled_port,
+                length_probe=lambda: query_wled_led_count(
+                    wled_host, wled_port)))
             if output is not None:
                 outputs.append(("wled", output))
         elif tolerant:

@@ -139,6 +139,11 @@ BASS_BRIGHTNESS_FLOOR = 0.35
 # showing separate bars.
 SPECTRUM_CUTOFF = 0.02
 
+# A bar tip dimmer than about 2/255 looks black on paper but some strips
+# still glow at it, so it is drawn as black instead of "almost black".
+# This is what makes "the strip should be dark here" true on real hardware.
+MIN_VISIBLE_SCALE = 0.008
+
 # How long after a suspend/shutdown fade Steam may keep publishing
 # before those frames are trusted as "the machine is awake again".
 BLACKOUT_WAKE_GRACE = 1.5
@@ -546,12 +551,14 @@ def render_vu(num_leds, config, level, peak):
             color = _audio_gradient(position, config.audio_color_low,
                                     config.audio_color_high)
 
-        if fill > 0.0:
+        if fill > MIN_VISIBLE_SCALE:
             frame.append(_scale(color, fill))
-        elif index in peak_indices and peak > 0.05:
-            # Full brightness, one LED: a dim ghost read as a stray pixel
-            # rather than as the peak the bar is falling back from.
-            frame.append(color)
+        elif (index in peak_indices and peak > 0.05
+                and level > MIN_VISIBLE_SCALE):
+            # Dimmer as it falls. The marker is also suppressed once the bar
+            # itself is gone: a lone pixel crawling through a black strip
+            # reads as an LED that turned on by itself, not as a peak.
+            frame.append(_scale(color, peak))
         else:
             frame.append(BLACK)
     return frame
@@ -584,7 +591,7 @@ def render_bass(num_leds, config, level):
     for index in range(num_leds):
         position = _audio_position(index, num_leds, config.audio_direction)
         fill = clamp(lit - position * last, 0.0, 1.0)
-        frame.append(_scale(color, fill) if fill > 0.0 else BLACK)
+        frame.append(_scale(color, fill) if fill > MIN_VISIBLE_SCALE else BLACK)
     return frame
 
 

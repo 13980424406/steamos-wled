@@ -446,21 +446,42 @@ class TestRenderers(unittest.TestCase):
         louder = render_vu(4, config, 0.95, 0.95)
         self.assertLess(max(softer[0]), max(louder[0]))
 
+    def test_peak_marker_never_lights_a_dark_strip(self):
+        """The marker belongs to the bar: no lone pixel in a black strip."""
+        config = OverlayConfig()
+        config.audio_mode = "gradient"
+        for direction in ("ltr", "rtl", "center"):
+            config.audio_direction = direction
+            for peak in (1.0, 0.6, 0.2):
+                with self.subTest(direction=direction, peak=peak):
+                    frame = render_vu(17, config, 0.0, peak)
+                    self.assertEqual(frame, [(0, 0, 0)] * 17)
+
+    def test_bar_tips_too_dim_to_see_are_black(self):
+        config = OverlayConfig()
+        config.audio_mode = "solid"
+        frame = render_vu(17, config, 0.0002, 0.0002)
+        self.assertEqual(frame, [(0, 0, 0)] * 17)
+
     def test_peak_marker_follows_the_bar_direction(self):
-        """One bright LED at the held peak, mirrored to match the bar."""
+        """One LED at the held peak, mirrored to match the bar, fading as
+        the peak falls."""
         config = OverlayConfig()
         config.audio_mode = "solid"
         config.audio_solid_color = (255, 0, 0)
-        ltr = render_vu(9, config, 0.0, 0.9)
-        self.assertEqual(ltr[7], (255, 0, 0))
+        ltr = render_vu(9, config, 0.2, 0.9)
+        self.assertEqual(ltr[7], (230, 0, 0))
         config.audio_direction = "rtl"
-        rtl = render_vu(9, config, 0.0, 0.9)
-        self.assertEqual(rtl[1], (255, 0, 0))
+        rtl = render_vu(9, config, 0.2, 0.9)
+        self.assertEqual(rtl[1], (230, 0, 0))
         config.audio_direction = "center"
-        centered = render_vu(9, config, 0.0, 0.9)
-        self.assertEqual(centered[0], (255, 0, 0))
-        self.assertEqual(centered[-1], (255, 0, 0))
-        self.assertEqual(centered.count((255, 0, 0)), 2)
+        centered = render_vu(9, config, 0.2, 0.9)
+        self.assertEqual(centered[0], (230, 0, 0))
+        self.assertEqual(centered[-1], (230, 0, 0))
+        self.assertEqual(centered.count((230, 0, 0)), 2)
+        # A peak on its way out is dimmer, not an abrupt on/off pixel.
+        self.assertLess(render_vu(9, config, 0.2, 0.3)[0],
+                        render_vu(9, config, 0.2, 0.9)[0])
 
 
 class TestSpectrumRendering(unittest.TestCase):

@@ -523,7 +523,11 @@ AUDIO_STREAM_PROPERTIES = (
     "{ stream.capture.sink = true "
     "application.name = steamos-wled "
     "node.name = steamos-wled-capture "
-    "node.description = steamos-wled-audio }"
+    "node.nick = steamos-wled "
+    "node.description = steamos-wled-audio "
+    # Mixers that label a capture stream by its media name showed the
+    # filename we pass as "-" (rendered as a stray "._"), so name that too.
+    "media.name = steamos-wled-audio }"
 )
 
 

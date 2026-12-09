@@ -46,6 +46,7 @@ from steamos_wled_bridge import (
     HDR_FMT,
     FrameStats,
     AudioRuntime,
+    WLEDSender,
     apply_gamma,
     build_outputs,
     dial_response,
@@ -54,6 +55,7 @@ from steamos_wled_bridge import (
     read_frame,
     remap_rgb,
     load_config,
+    wled_led_count_from_info,
     OverlayTicker,
     BreathRenderer,
     PatrolRenderer,
@@ -214,6 +216,65 @@ class TestRemapRgb(unittest.TestCase):
         rgb = [(i * 15, 0, 0) for i in range(17)]
         remapped = remap_rgb(rgb, 34)
         self.assertEqual(len(remapped), 34)
+
+
+class TestWledTransport(unittest.TestCase):
+    """Frames have to switch off the LEDs our own count does not cover."""
+
+    class FakeSocket(object):
+        def __init__(self):
+            self.sent = []
+
+        def sendto(self, payload, address):
+            self.sent.append(payload)
+
+        def close(self):
+            pass
+
+    def sender(self, **kwargs):
+        sender = WLEDSender("127.0.0.1", 21324, **kwargs)
+        sender.sock.close()
+        sender.sock = self.FakeSocket()
+        return sender
+
+    def test_frame_is_sent_unchanged_without_a_known_length(self):
+        sender = self.sender()
+        sender.send_rgb([(1, 2, 3)] * 4)
+        packet = sender.sock.sent[0]
+        self.assertEqual(len(packet), 4 + 4 * 3)
+
+    def test_tail_beyond_our_count_is_turned_off(self):
+        sender = self.sender(strip_length=6)
+        sender.send_rgb([(1, 2, 3)] * 4)
+        packet = sender.sock.sent[0]
+        self.assertEqual(packet[0], WLEDSender.PROTOCOL_DNRGB)
+        self.assertEqual(len(packet), 4 + 6 * 3)
+        self.assertEqual(packet[4 + 4 * 3:], b"\x00\x00\x00" * 2)
+
+    def test_a_longer_known_length_still_works(self):
+        sender = self.sender(strip_length=2)
+        sender.send_rgb([(9, 9, 9)] * 4)
+        self.assertEqual(len(sender.sock.sent[0]), 4 + 4 * 3)
+
+    def test_info_payload_yields_the_led_count(self):
+        self.assertEqual(
+            wled_led_count_from_info({"leds": {"count": 34}}), 34)
+        self.assertIsNone(wled_led_count_from_info({"leds": {}}))
+        self.assertIsNone(wled_led_count_from_info({"leds": {"count": 0}}))
+        self.assertIsNone(wled_led_count_from_info({}))
+
+    def test_length_is_probed_once_on_the_first_frame(self):
+        calls = []
+
+        def probe():
+            calls.append(1)
+            return 6
+
+        sender = self.sender(length_probe=probe)
+        sender.send_rgb([(1, 2, 3)] * 4)
+        sender.send_rgb([(1, 2, 3)] * 4)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(sender.sock.sent[0]), 4 + 6 * 3)
 
 
 def kernel_default_header(**overrides):
