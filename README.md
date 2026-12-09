@@ -426,6 +426,33 @@ brightness, and `audio_bass_release` (default 0.12 s) is the fade-out
 after each hit. Set `audio_bass_adapt = 0` to disable the tracking if you
 really want absolute brightness.
 
+`bass` is also **level-independent**: it normalises the low end against a
+slow (3 s) peak, so the same track looks the same whatever the system
+volume is — the capture stream shows up in the desktop volume mixer as an
+ordinary application, and turning it down used to make this mode need its
+own, much louder, volume setting. `audio_bass_threshold` is therefore a
+*share of the recent peak* ("a hit 25 % above the floor is full
+brightness"), not an absolute level.
+
+`gradient` and `solid` also keep a **peak marker**: one full-brightness
+LED at the highest recent level, holding the hit for 0.35 s and then
+gliding back down the bar over about 3 s, so a short hit stays readable
+after the bar has collapsed. It follows the bar's orientation — falling
+towards the origin for `audio_direction = rtl`, and drawn mirrored on
+*both* sides for `center`.
+
+**The two entries in the system volume mixer.** Capture is an ordinary
+PipeWire stream, so it shows up next to the browser or the game:
+`Chromium` (or the game) is the playback whose volume is being analysed,
+and `steamos-wled` is this software's capture stream (it used to appear as
+`pw-cat._`, because `pw-record` is a `pw-cat` symlink). That slider scales
+everything the analysis hears. `bass` mode, beat detection and the noise
+check normalise their input, so they ignore it, but the VU and spectrum
+bars still follow absolute level on purpose — they are a loudness meter.
+If the capture is quiet, widen the window with `audio_level_floor` /
+`audio_level_ceiling` instead of guessing; the desktop manager shows the
+resulting input level in dBFS next to the live strip.
+
 **Recipe: kick-synced full-strip flash (the DJ look).** Enable the audio
 layer, select `bass`, and pick the flash colour:
 
@@ -766,7 +793,9 @@ polls the bridge fourteen times a second (`preview` on the event socket)
 for the frame the frame loop last sent, so what the widget shows is the
 pixels on the strip, not a second renderer's guess — Steam frames, events,
 temperature and audio all included. Untick **Live strip** to stop the
-polling; a stopped service simply leaves the widget dark.
+polling; a stopped service simply leaves the widget dark. Next to it the
+window shows the analysed **input level in dBFS** — the fastest way to see
+a capture stream that the system mixer has faded down.
 
 | VU mode | Direction | Palette / auto gain / rise / fall | Beat flash |
 | --- | --- | --- | --- |

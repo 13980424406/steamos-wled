@@ -398,6 +398,30 @@ def _audio_position(index, num_leds, direction):
     return index / float(num_leds - 1)
 
 
+def _audio_peak_indices(peak, num_leds, direction):
+    """LEDs that mark the held peak, in the bar's own orientation.
+
+    The peak has to be placed in the *bar*, not in the LED array: with
+    ``rtl`` the LED at index ``k`` is at scale position ``1 - k/(n-1)``,
+    and with ``center`` the scale runs outward from the middle and both
+    halves are mirror images of each other.
+    """
+    if num_leds <= 0:
+        return set()
+    if num_leds == 1:
+        return {0}
+    peak = clamp(peak, 0.0, 1.0)
+    span = num_leds - 1
+    if direction == "center":
+        middle = span / 2.0
+        offset = int(round(peak * middle))
+        return {int(round(middle)) - offset, int(round(middle)) + offset}
+    distance = int(round(peak * span))
+    if direction == "rtl":
+        return {span - distance}
+    return {distance}
+
+
 def _audio_gradient(position, color_low, color_high):
     return tuple(
         int(round(color_low[channel] + (color_high[channel] - color_low[channel]) * position))
@@ -506,7 +530,7 @@ def render_vu(num_leds, config, level, peak):
         return [_scale(config.audio_solid_color, brightness)] * num_leds
 
     lit_count = level * num_leds
-    peak_position = int(round(peak * (num_leds - 1)))
+    peak_indices = _audio_peak_indices(peak, num_leds, config.audio_direction)
     frame = []
     for index in range(num_leds):
         position = _audio_position(index, num_leds, config.audio_direction)
@@ -524,8 +548,10 @@ def render_vu(num_leds, config, level, peak):
 
         if fill > 0.0:
             frame.append(_scale(color, fill))
-        elif index == peak_position and peak > 0.05:
-            frame.append(_scale(color, 0.6))
+        elif index in peak_indices and peak > 0.05:
+            # Full brightness, one LED: a dim ghost read as a stray pixel
+            # rather than as the peak the bar is falling back from.
+            frame.append(color)
         else:
             frame.append(BLACK)
     return frame
@@ -788,6 +814,7 @@ class _Layer(object):
         self.bass = 0.0
         self.bass_level = 0.0
         self.clarity = 0.0
+        self.input_db = None
         self.beat = 0.0
         self.beat_at = None
         self.hue_phase = 0.0
@@ -1077,7 +1104,8 @@ class OverlayManager(object):
         return self._state_is_active(layer, now)
 
     def update_audio(self, level, peak=0.0, now=None, spectrum=None,
-                     beat=0.0, bass=None, bass_level=None, clarity=None):
+                     beat=0.0, bass=None, bass_level=None, clarity=None,
+                     input_db=None):
         """Feed one audio level sample; returns True while active."""
         now = self.now(now)
         layer = self._states[STATE_AUDIO]
@@ -1096,6 +1124,8 @@ class OverlayManager(object):
             layer.bass_level = clamp(bass_level, 0.0, 1.0)
         if clarity is not None:
             layer.clarity = clamp(clarity, 0.0, 1.0)
+        if input_db is not None:
+            layer.input_db = input_db
         # Advance the hue palette: a slow drift plus low-end energy, so a
         # bright low end visibly rotates the colour. The time-domain level
         # is used rather than the spectrum because the dB-mapped bands sit
@@ -1221,6 +1251,8 @@ class OverlayManager(object):
                 "active": self.active_layer(now) == STATE_AUDIO,
                 "level": round(audio.level, 3),
                 "bass": round(audio.bass, 3),
+                "db": (None if audio.input_db is None
+                       else round(audio.input_db, 1)),
             },
         }
 

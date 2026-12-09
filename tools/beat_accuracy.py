@@ -46,7 +46,8 @@ class Collector(object):
         self.beats = []
 
     def update_audio(self, level, peak=0.0, now=None, spectrum=None,
-                     beat=0.0, bass=None, bass_level=None, clarity=None):
+                     beat=0.0, bass=None, bass_level=None, clarity=None,
+                     input_db=None):
         self.levels.append(level)
         self.bass.append(bass)
         self.bass_levels.append(bass_level)

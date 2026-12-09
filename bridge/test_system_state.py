@@ -134,11 +134,13 @@ class FakeOverlays(object):
         self.temperatures.append(celsius)
 
     def update_audio(self, level, peak=0.0, now=None, spectrum=None,
-                     beat=0.0, bass=None, bass_level=None, clarity=None):
+                     beat=0.0, bass=None, bass_level=None, clarity=None,
+                     input_db=None):
         self.audio.append((level, peak, spectrum))
         self.beats.append(beat)
         self.bass.append(bass)
         self.bass_levels.append(bass_level)
+        self.input_db = input_db
 
 
 class TestMonitors(unittest.TestCase):
@@ -460,6 +462,57 @@ class TestBeatDetection(unittest.TestCase):
     def stream(self, monitor, chunks, amplitude, frequency=55.0, start=0):
         for index in range(chunks):
             monitor._process(self.bass(amplitude, frequency, start + index))
+
+    def kick_pattern(self, gain, chunks=120):
+        """Two kicks per second: one loud chunk, silence in between."""
+        clock = [0.0]
+        monitor = AudioMonitor(FakeOverlays(), spectrum=True,
+                               detect=lambda: None, clock=lambda: clock[0])
+        gates = []
+        for index in range(chunks):
+            clock[0] = index * system_state.AUDIO_CHUNK_SECONDS
+            if index % 25 == 0:
+                chunk = self.bass(28000 * gain, start=index)
+            else:
+                chunk = self.quiet()
+            monitor._process(chunk)
+            gates.append(monitor.bass)
+        return gates
+
+    def test_bass_gate_ignores_the_capture_volume(self):
+        """The mixer's record slider must not change the look.
+
+        The capture stream appears in the desktop volume mixer as an
+        ordinary application; at 16 % everything the analysis sees is 16 dB
+        quieter, which used to close the gate completely.
+        """
+        loud = self.kick_pattern(1.0)
+        quiet = self.kick_pattern(0.16)
+        self.assertGreater(max(loud), 0.8)
+        self.assertGreater(max(quiet), 0.8)
+        for index, (one, other) in enumerate(zip(loud, quiet)):
+            self.assertAlmostEqual(one, other, delta=0.05,
+                                   msg="chunk %d" % index)
+
+    def test_peak_holds_then_falls_slowly(self):
+        """A hit has to stay readable instead of shooting down the bar."""
+        clock = [0.0]
+        monitor = AudioMonitor(FakeOverlays(), detect=lambda: None,
+                               clock=lambda: clock[0])
+        loud = self.bass(28000, frequency=120.0)
+        clock[0] = 0.0
+        monitor._process(loud)
+        hit = monitor.peak
+        self.assertGreater(hit, 0.9)
+        clock[0] = 0.2                     # inside the hold window
+        for _ in range(10):
+            monitor._process(self.quiet())
+        self.assertAlmostEqual(monitor.peak, hit, delta=0.02)
+        clock[0] = 1.0
+        for _ in range(25):                # 0.5 s of silence
+            monitor._process(self.quiet())
+        self.assertLess(monitor.peak, hit - 0.1)
+        self.assertGreater(monitor.peak, 0.6)
 
     def test_bass_gate_is_dark_in_silence(self):
         monitor = AudioMonitor(FakeOverlays(), spectrum=True,

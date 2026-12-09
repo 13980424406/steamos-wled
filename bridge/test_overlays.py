@@ -446,6 +446,22 @@ class TestRenderers(unittest.TestCase):
         louder = render_vu(4, config, 0.95, 0.95)
         self.assertLess(max(softer[0]), max(louder[0]))
 
+    def test_peak_marker_follows_the_bar_direction(self):
+        """One bright LED at the held peak, mirrored to match the bar."""
+        config = OverlayConfig()
+        config.audio_mode = "solid"
+        config.audio_solid_color = (255, 0, 0)
+        ltr = render_vu(9, config, 0.0, 0.9)
+        self.assertEqual(ltr[7], (255, 0, 0))
+        config.audio_direction = "rtl"
+        rtl = render_vu(9, config, 0.0, 0.9)
+        self.assertEqual(rtl[1], (255, 0, 0))
+        config.audio_direction = "center"
+        centered = render_vu(9, config, 0.0, 0.9)
+        self.assertEqual(centered[0], (255, 0, 0))
+        self.assertEqual(centered[-1], (255, 0, 0))
+        self.assertEqual(centered.count((255, 0, 0)), 2)
+
 
 class TestSpectrumRendering(unittest.TestCase):
     def test_bands_map_left_to_right_and_stay_dark_when_quiet(self):

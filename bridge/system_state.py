@@ -52,6 +52,8 @@ SPECTRUM_HIGH_PROBE_SPACING_HZ = 75.0
 SPECTRUM_WINDOW_SECONDS = 0.04
 SPECTRUM_FLOOR_DB = -55.0
 SPECTRUM_CEILING_DB = -12.0
+# Reported for a band with no energy at all (never a real measurement).
+SPECTRUM_SILENT_DB = -200.0
 
 # Loudness window for the VU level. A club-level mix lands around -14 dBFS
 # RMS and quiet dialogue around -35 dBFS, so this window keeps both
@@ -64,7 +66,12 @@ AUDIO_CEILING_DB = -6.0
 # a VU overlay look like random flicker instead of rhythm.
 LEVEL_ATTACK = 0.85
 LEVEL_RELEASE = 0.28
-LEVEL_PEAK_FALL = 0.02
+# The peak marker (gradient/solid) holds the hit for a moment and then
+# slides down the bar over ~3 s. At the old 1 s per full scale it crossed
+# 17 LEDs in a third of a second and read as a single stray pixel rather
+# than a peak that is falling back.
+LEVEL_PEAK_HOLD = 0.35
+LEVEL_PEAK_FALL = 0.0067
 
 # Beat detection looks for a *rise* in the low end (an onset), measured on
 # the linear time-domain level: the dB-mapped spectrum saturates on any
@@ -105,6 +112,20 @@ BASS_CUTOFF_HZ = 120.0
 BASS_GAIN = 3.0
 BASS_CLARITY_LOW = 0.30
 BASS_CLARITY_HIGH = 0.42
+# The gate must react to the shape of the low end, not to how loud the
+# capture happens to be: the same track looked different at 15 % and 100 %
+# capture volume, which is why bass mode needed its own, much higher, system
+# volume than the VU modes. A slow peak follower divides the level, so a kick
+# that doubles the low end fills the strip at any gain (measured: identical
+# frames at 0, 6 and 16 dB of attenuation).
+BASS_AGC_DECAY = math.exp(-AUDIO_CHUNK_SECONDS / 3.0)
+BASS_AGC_FLOOR = 0.02
+# The floor sits this far above the sustained level. Without the margin a
+# held note keeps the gate ~16 % open forever: the level ripples a few per
+# cent around the floor that tracks it, and every ripple peak counts as
+# headroom. A kick rises far above the margin (measured: 5x the bed), so it
+# is untouched.
+BASS_FLOOR_MARGIN = 0.08
 # Second, independent check: a smoothed "tonality" of the spectrum (how far
 # the loudest band sits above the average). Measured over 6 s of audio:
 # kick tracks 0.56-0.78, dense loud mixes 0.35-0.39, brown noise 0.27-0.30,
@@ -119,6 +140,16 @@ TONALITY_WINDOW = 0.25
 # grooves 0.62-0.78).
 TONALITY_PERCENTILE = 1.0
 TONALITY_ACTIVE_LEVEL = 0.02
+# The band levels are clamped at 0 and 1, so at a lower input level the
+# bands of a quiet capture sink towards 0 and the contrast between them
+# shrinks: quiet music started to look like brown noise, and turning the
+# capture stream down in the system mixer weakened beat detection. The
+# bands are therefore shifted by the slow input peak first, as if the
+# capture were always at this RMS (-14 dBFS, a normal loud master), which
+# makes the check gain-invariant while keeping the measured thresholds.
+TONALITY_REFERENCE_RMS = 0.4
+TONALITY_MAX_BOOST_DB = 30.0
+TONALITY_MAX_CUT_DB = 6.0
 # When the gate starts from silence, the floor is seeded at half of what is
 # playing right now: the first hit still slams on, but a drone does not sit
 # at full brightness while the floor climbs to it.
@@ -168,6 +199,27 @@ def read_max_temperature(temp_root=TEMP_PREFIX, drm_root=DRM_PREFIX,
     return max(readings) if readings else None
 
 
+def block_db(samples):
+    """RMS of one block in dBFS, or None when the block carries no signal."""
+    if not samples:
+        return None
+    total = 0
+    for sample in samples:
+        total += sample * sample
+    rms = (total / len(samples)) ** 0.5
+    if rms <= 0.0:
+        return None
+    return 20.0 * math.log10(rms / 32768.0)
+
+
+def level_from_db(decibels, floor_db=AUDIO_FLOOR_DB,
+                  ceiling_db=AUDIO_CEILING_DB):
+    if decibels is None:
+        return 0.0
+    span = max(ceiling_db - floor_db, 1.0)
+    return _clamp((decibels - floor_db) / span, 0.0, 1.0)
+
+
 def level_from_samples(samples, floor_db=AUDIO_FLOOR_DB,
                        ceiling_db=AUDIO_CEILING_DB):
     """Map a block of signed 16-bit samples to a 0..1 VU level.
@@ -176,17 +228,7 @@ def level_from_samples(samples, floor_db=AUDIO_FLOOR_DB,
     above half of full scale), which flattens away the loud/quiet
     contrast that makes the strip feel rhythmic. Decibels keep it.
     """
-    if not samples:
-        return 0.0
-    total = 0
-    for sample in samples:
-        total += sample * sample
-    rms = (total / len(samples)) ** 0.5
-    if rms <= 0.0:
-        return 0.0
-    decibels = 20.0 * math.log10(rms / 32768.0)
-    span = max(ceiling_db - floor_db, 1.0)
-    return _clamp((decibels - floor_db) / span, 0.0, 1.0)
+    return level_from_db(block_db(samples), floor_db, ceiling_db)
 
 
 def spectrum_centres(bands=SPECTRUM_BANDS, low=SPECTRUM_LOW_HZ,
@@ -282,11 +324,16 @@ def spectrum_levels(samples, rate=AUDIO_SAMPLE_RATE, bands=SPECTRUM_BANDS,
                     floor_db=SPECTRUM_FLOOR_DB,
                     ceiling_db=SPECTRUM_CEILING_DB,
                     decimation=SPECTRUM_DECIMATION,
-                    split_hz=SPECTRUM_SPLIT_HZ):
+                    split_hz=SPECTRUM_SPLIT_HZ, with_db=False):
     """Per-band energy of one chunk, each mapped to 0..1.
 
     Silence returns all zeros. Band 0 is the lowest frequency, so the
     caller can lay the result across the strip left to right.
+
+    With ``with_db`` the per-band decibels are returned as well
+    (``(levels, decibels)``). The tonality check needs them: the mapped
+    values clamp at both ends, so a quieter capture shrinks the contrast
+    between bands, while decibels simply shift down as a whole.
 
     Two resolutions are used on purpose. Bass needs the long window (a
     40 Hz bin is what separates a kick from a bassline), but a long window
@@ -296,15 +343,20 @@ def spectrum_levels(samples, rate=AUDIO_SAMPLE_RATE, bands=SPECTRUM_BANDS,
     probe grid, where the ear cares about presence rather than pitch.
     """
     if not samples or bands <= 0:
+        if with_db:
+            return [0.0] * max(bands, 0), [SPECTRUM_SILENT_DB] * max(bands, 0)
         return [0.0] * max(bands, 0)
 
     effective_rate = rate / float(max(decimation, 1))
     ceiling = min(high, effective_rate / 2.0)
     edges = spectrum_edges(bands, low, ceiling)
     if not edges:
+        if with_db:
+            return [0.0] * bands, [SPECTRUM_SILENT_DB] * bands
         return [0.0] * bands
 
     levels = [0.0] * bands
+    band_db = [SPECTRUM_SILENT_DB] * bands
     span = max(ceiling_db - floor_db, 1.0)
     split = min(max(split_hz, low), ceiling)
     short_length = int(round(rate * SPECTRUM_SHORT_WINDOW_SECONDS))
@@ -345,6 +397,10 @@ def spectrum_levels(samples, rate=AUDIO_SAMPLE_RATE, bands=SPECTRUM_BANDS,
             level = _clamp((decibels - floor_db) / span, 0.0, 1.0)
             if level > levels[band]:
                 levels[band] = level
+            if decibels > band_db[band]:
+                band_db[band] = decibels
+    if with_db:
+        return levels, band_db
     return levels
 
 
@@ -387,6 +443,7 @@ class SpectrumAnalyser(object):
         # AGC exists to flatten the bands, which is the opposite of what
         # an onset detector wants.
         self.raw = [0.0] * bands
+        self.raw_db = [SPECTRUM_SILENT_DB] * bands
         self.window = window_samples or int(
             AUDIO_SAMPLE_RATE * SPECTRUM_WINDOW_SECONDS)
         self._history = []
@@ -395,8 +452,10 @@ class SpectrumAnalyser(object):
         self._history.extend(samples)
         if len(self._history) > self.window:
             del self._history[:len(self._history) - self.window]
-        raw = spectrum_levels(self._history, bands=self.bands)
+        raw, raw_db = spectrum_levels(self._history, bands=self.bands,
+                                      with_db=True)
         self.raw = raw
+        self.raw_db = raw_db
         decay = AGC_DECAY.get(self.agc, 0.0)
         levels = []
         for index, value in enumerate(raw):
@@ -417,6 +476,7 @@ class SpectrumAnalyser(object):
         self.peaks = [0.0] * self.bands
         self.smoothed = [0.0] * self.bands
         self.raw = [0.0] * self.bands
+        self.raw_db = [SPECTRUM_SILENT_DB] * self.bands
         self._history = []
 
 
@@ -459,11 +519,24 @@ class TemperatureMonitor(object):
 SINK_ALIAS = "@DEFAULT_AUDIO_SINK@"
 
 
+AUDIO_STREAM_PROPERTIES = (
+    "{ stream.capture.sink = true "
+    "application.name = steamos-wled "
+    "node.name = steamos-wled-capture "
+    "node.description = steamos-wled-audio }"
+)
+
+
 def _audio_command(target=None):
     return [
         "pw-record",
         "--target", target or SINK_ALIAS,
-        "-P", "{ stream.capture.sink = true }",
+        # Without these the stream shows up in the desktop mixer as
+        # "pw-cat._" (pw-record is a pw-cat symlink and PipeWire falls back
+        # to the binary name), and its capture-volume slider silently scales
+        # everything the analysis sees. Values must stay free of spaces:
+        # this is one SPA-JSON object parsed by pw-cat, not a shell word.
+        "-P", AUDIO_STREAM_PROPERTIES,
         "--rate", str(AUDIO_SAMPLE_RATE),
         "--channels", "1",
         "--format", "s16",
@@ -649,6 +722,8 @@ class AudioMonitor(object):
         self.max_backlog_chunks = 5
         self.bass = 0.0
         self._bass_baseline = None
+        self._bass_agc = BASS_AGC_FLOOR
+        self._rms_peak = 0.0
         self._tonality_window = collections.deque(
             maxlen=max(1, int(round(TONALITY_WINDOW / AUDIO_CHUNK_SECONDS))))
         self._bass_state = 0.0
@@ -669,6 +744,10 @@ class AudioMonitor(object):
         self._thread = None
         self.level = 0.0
         self.peak = 0.0
+        self._peak_hold = 0.0
+        # dBFS of the last chunk, for the desktop tool: this is the number
+        # that tells a quiet capture (mixer slider) from quiet music.
+        self.input_db = None
         self.last_beat = 0.0
         self._reported_missing = False
         self._announced_user = None
@@ -831,25 +910,36 @@ class AudioMonitor(object):
 
     def _process(self, samples):
         """Turn one chunk into level/peak (and bands) for the overlay."""
-        immediate = level_from_samples(samples, self.floor_db,
-                                       self.ceiling_db)
+        decibels = block_db(samples)
+        self.input_db = decibels
+        immediate = level_from_db(decibels, self.floor_db, self.ceiling_db)
         if immediate > self.level:
             self.level += (immediate - self.level) * LEVEL_ATTACK
         else:
             self.level += (immediate - self.level) * LEVEL_RELEASE
         if immediate > self.peak:
             self.peak = immediate
-        else:
+            self._peak_hold = self._clock() + LEVEL_PEAK_HOLD
+        elif self._clock() >= self._peak_hold:
             self.peak = max(0.0, self.peak - LEVEL_PEAK_FALL)
         analyser = self.analyser
         bands = analyser.update(samples) if analyser is not None else None
         bass_level, ratio = self._bass_level(samples)
+        # Slow peak of the low end, shared by everything downstream so the
+        # analysis does not depend on the system mixer's capture volume (the
+        # capture stream appears there as an ordinary application slider).
+        self._bass_agc = max(BASS_AGC_FLOOR, bass_level,
+                             self._bass_agc * BASS_AGC_DECAY)
+        rms = self._chunk_rms(samples)
+        self._rms_peak = max(rms, self._rms_peak * BASS_AGC_DECAY)
         # Tonality must look at the *pre-AGC* bands: the automatic gain
         # control exists to make quiet material fill the strip, which also
         # lifts a noise floor until every band looks loud and the contrast
         # of real music vanishes.
-        raw_bands = analyser.raw if analyser is not None else None
-        tonality = self._tonality(raw_bands, self._chunk_rms(samples))
+        raw_bands = None
+        if analyser is not None:
+            raw_bands = self._gain_shifted_bands(analyser.raw_db)
+        tonality = self._tonality(raw_bands, rms, self._rms_peak)
         # Both checks must agree: the time-domain share rejects white and
         # pink noise, the smoothed tonality rejects brown noise (which is
         # nothing but sub-bass and would otherwise look like a kick track).
@@ -864,7 +954,8 @@ class AudioMonitor(object):
         self._bass_gate(bass_level, clarity)
         self.overlays.update_audio(self.level, self.peak, spectrum=bands,
                                    beat=beat, bass=self.bass,
-                                   bass_level=bass_level, clarity=clarity)
+                                   bass_level=bass_level, clarity=clarity,
+                                   input_db=decibels)
 
     @staticmethod
     def _chunk_rms(samples):
@@ -875,6 +966,23 @@ class AudioMonitor(object):
         for sample in samples:
             total += sample * sample
         return (total / len(samples)) ** 0.5 / 32768.0
+
+    def _gain_shifted_bands(self, band_db):
+        """Band levels mapped as if the capture were at the reference RMS.
+
+        The 0..1 band mapping clamps at both ends, so the same track at two
+        capture volumes produces two different contrasts. Shifting the
+        decibels by the slow input peak first keeps the comparison in the
+        space the thresholds were measured in.
+        """
+        if self._rms_peak <= 0.0:
+            return []
+        shift = _clamp(-20.0 * math.log10(self._rms_peak
+                                          / TONALITY_REFERENCE_RMS),
+                       -TONALITY_MAX_CUT_DB, TONALITY_MAX_BOOST_DB)
+        span = max(SPECTRUM_CEILING_DB - SPECTRUM_FLOOR_DB, 1.0)
+        return [_clamp((value + shift - SPECTRUM_FLOOR_DB) / span, 0.0, 1.0)
+                for value in band_db]
 
     def _bass_level(self, samples):
         """Low end of one chunk: ``(level, clarity)``.
@@ -917,7 +1025,7 @@ class AudioMonitor(object):
         span = BASS_CLARITY_HIGH - BASS_CLARITY_LOW
         return _clamp((ratio - BASS_CLARITY_LOW) / span, 0.0, 1.0)
 
-    def _tonality(self, bands, level):
+    def _tonality(self, bands, level, reference=None):
         """Spectral tonality over the last quarter second, 0..1.
 
         A drum concentrates its energy in a few bands; noise spreads it.
@@ -928,10 +1036,25 @@ class AudioMonitor(object):
         also survives a noise bed far better (measured: grooves 0.62-0.72,
         lo-fi over pink noise 0.51, brown noise 0.38, pink 0.26, white
         0.20), which is what separates music from rain at a useful margin.
+
+        ``bands`` are pre-AGC band levels **already shifted by the input
+        peak** (see TONALITY_REFERENCE_RMS): the 0..1 mapping clamps at
+        both ends, so without the shift a quieter capture compresses the
+        contrast and quiet music starts to look like noise.
+
+        ``level`` is only a silence gate, and it is compared against
+        ``reference`` (a slow peak) rather than against full scale, so a
+        capture stream turned down in the system mixer is not mistaken for
+        silence.
         """
         if not bands:
-            return 1.0
-        if level >= TONALITY_ACTIVE_LEVEL:
+            # No spectrum available (the analyser is off): do not claim the
+            # material is noise, or beats and the bass gate go dead.
+            return TONALITY_HIGH
+        threshold = TONALITY_ACTIVE_LEVEL
+        if reference:
+            threshold *= reference
+        if level >= threshold and level > 0.0:
             contrast = max(bands) - sum(bands) / len(bands)
             self._tonality_window.append(contrast)
         if not self._tonality_window:
@@ -957,11 +1080,20 @@ class AudioMonitor(object):
         slamming it back on. A flat spectrum (white noise, rain, a fan) is
         rejected outright, however loud it is.
         """
-        level = _clamp(level, 0.0, 1.0)
+        if level < 0.0:
+            level = 0.0
         if clarity <= 0.0:
             self._bass_baseline = None
             self.bass = 0.0
+            self._bass_agc = max(BASS_AGC_FLOOR,
+                                 self._bass_agc * BASS_AGC_DECAY)
             return self.bass
+        # Normalise against a slow peak so the mode is independent of the
+        # system mixer's capture volume (see BASS_AGC_DECAY): a quiet kick
+        # track and a loud one then look the same.
+        self._bass_agc = max(BASS_AGC_FLOOR, level,
+                             self._bass_agc * BASS_AGC_DECAY)
+        level = level / self._bass_agc
         # The floor follows the *mean* of the last 100 ms, not the level of
         # this chunk: the chunk RMS of a held note ripples with its phase,
         # and a floor built from the instantaneous value parks just under
@@ -970,7 +1102,8 @@ class AudioMonitor(object):
         # kick's attack is not averaged away.
         reference = level
         if self._bass_history:
-            reference = sum(self._bass_history) / len(self._bass_history)
+            reference = (sum(self._bass_history)
+                         / len(self._bass_history) / self._bass_agc)
         interval = AUDIO_CHUNK_SECONDS
         if self.bass_adapt > 0:
             rise = interval / self.bass_adapt
@@ -990,7 +1123,8 @@ class AudioMonitor(object):
         else:
             self._bass_baseline = 0.0
 
-        floor = max(BASS_SILENCE_FLOOR, self._bass_baseline)
+        floor = max(BASS_SILENCE_FLOOR,
+                    self._bass_baseline * (1.0 + BASS_FLOOR_MARGIN))
         span = max(self.bass_threshold, 0.05)
         target = _clamp((level - floor) / span, 0.0, 1.0) * clarity
         if target > self.bass:
@@ -1077,7 +1211,7 @@ class AudioMonitor(object):
             return 0.0
         threshold = max(self._flux * self.beat_sensitivity,
                         BEAT_RELATIVE_FLOOR * self._bass_slow,
-                        BEAT_MIN_FLUX)
+                        BEAT_MIN_FLUX * self._bass_agc)
         if flux <= threshold or flux <= 0.0:
             return 0.0
         now = self._clock()

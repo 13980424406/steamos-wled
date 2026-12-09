@@ -126,7 +126,10 @@ class SummaryTests(unittest.TestCase):
         loud = measure(1.0)
         quiet = measure(0.05)
         self.assertGreater(loud.level_sum, quiet.level_sum)
-        self.assertGreater(loud.bass_max, quiet.bass_max)
+        # The bass gate normalises against the input peak, so it no longer
+        # reports loudness - that is exactly what makes bass mode usable at
+        # any system volume.
+        self.assertAlmostEqual(loud.bass_max, quiet.bass_max, delta=0.05)
 
     def test_empty_summary_is_explicit(self):
         self.assertEqual(probe.Summary().report(), "no audio received")

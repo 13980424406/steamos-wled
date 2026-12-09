@@ -206,6 +206,17 @@ def preview_colors(payload, default_leds=17):
     return [(0, 0, 0)] * leds
 
 
+def preview_db_text(payload):
+    """Short input-level readout, so a muted capture is obvious."""
+    audio = payload.get("audio") if isinstance(payload, dict) else None
+    if not isinstance(audio, dict):
+        return ""
+    decibels = audio.get("db")
+    if not isinstance(decibels, (int, float)):
+        return ""
+    return "%.1f dBFS" % decibels
+
+
 class PreviewStrip(tk.Canvas):
     """The strip as the bridge is sending it, refreshed a few times a second."""
 
@@ -456,8 +467,11 @@ class Manager(tk.Tk):
         # in a window that already fills a 1280x800 desktop.
         self.preview_strip = PreviewStrip(status_row, width=250)
         self.preview_strip.grid(row=0, column=1, sticky="w", padx=(10, 12))
+        self.preview_db = tk.StringVar(value="")
+        ttk.Label(status_row, textvariable=self.preview_db,
+                  width=11).grid(row=0, column=2, sticky="w", padx=(0, 12))
         ttk.Label(status_row, textvariable=self.status).grid(
-            row=0, column=2, sticky="w"
+            row=0, column=3, sticky="w"
         )
 
         buttons = ttk.Frame(outer)
@@ -1163,8 +1177,10 @@ class Manager(tk.Tk):
             # Bridge stopped (or never started): keep the widget quiet
             # instead of raising inside the Tk loop.
             self.preview_strip.show_frame([])
+            self.preview_db.set("")
         else:
             self.preview_strip.show_frame(preview_colors(reply))
+            self.preview_db.set(preview_db_text(reply))
         self._preview_job = self.after(PREVIEW_POLL_MS, self._preview_poll)
 
     def _close(self):
