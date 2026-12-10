@@ -111,6 +111,18 @@ class TestConfigParsing(unittest.TestCase):
         self.assertEqual(parse_color("300,-5,9", (0, 0, 0)), (255, 0, 9))
         self.assertEqual(parse_color("junk", (9, 9, 9)), (9, 9, 9))
 
+    def test_hiding_steam_defaults_to_off(self):
+        config = OverlayConfig.from_mapping({})
+        self.assertFalse(config.hide_steam_effect)
+        self.assertFalse(config.hide_download_progress)
+
+        config = OverlayConfig.from_mapping({
+            "hide_steam_effect": "yes",
+            "hide_download_progress": "on",
+        })
+        self.assertTrue(config.hide_steam_effect)
+        self.assertTrue(config.hide_download_progress)
+
 
 class TestTemperatureState(unittest.TestCase):
     def setUp(self):
@@ -149,6 +161,20 @@ class TestTemperatureState(unittest.TestCase):
 
 
 class TestAudioState(unittest.TestCase):
+    def test_temperature_outranks_the_audio_bars(self):
+        manager = make_manager(temp_enabled=True, audio_enabled=True)
+        manager.set_base(BASE_GREEN, now=0.0)
+        manager.update_audio(1.0, 1.0, now=0.0)
+        self.assertEqual(manager.governing(now=0.0), STATE_AUDIO)
+
+        # An overheating CPU is rare and short-lived; it takes the strip
+        # even while music is playing.
+        manager.update_temperature(82.0, now=0.1)
+        self.assertEqual(manager.governing(now=0.1), STATE_TEMPERATURE)
+        manager.update_temperature(50.0, now=0.2)
+        # Cooled down again: the bars are back, from the same samples.
+        self.assertEqual(manager.governing(now=2.5), STATE_AUDIO)
+
     def test_silence_is_held_then_released(self):
         manager = make_manager(audio_enabled=True, audio_release=0.8)
         manager.set_base(BASE_GREEN, now=0.0)
@@ -791,6 +817,179 @@ class TestRoutedSenderIntegration(unittest.TestCase):
         self.sender.send_rgb([(0, 0, 200)] * 17)
         self.assertFalse(self.manager.blackout)
         self.assertEqual(self.fanout.frames[-1], [(0, 0, 200)] * 4)
+
+
+class TestBaseGate(unittest.TestCase):
+    """Steam's picture is suppressed only when the audio layer says so."""
+
+    STEAM = [(200, 0, 0)] * 17
+    STEAM_OUT = [(200, 0, 0)] * 4
+    BLACK = [(0, 0, 0)] * 4
+
+    def setUp(self):
+        from steamos_wled_bridge import RoutedSender
+        self.now = [0.0]
+        self.fanout = RecordingFanout()
+        self.config = OverlayConfig()
+        self.config.audio_enabled = True
+        self.manager = OverlayManager(
+            4, self.config, clock=lambda: self.now[0])
+        self.sender = RoutedSender(self.fanout, 4, self.manager,
+                                   clock=lambda: self.now[0])
+
+    def paint(self, frames=4, step=0.01):
+        """Emulate the download bar: a stream of frames, not one write."""
+        for _ in range(frames):
+            self.now[0] += step
+            self.sender.send_rgb(self.STEAM, "manual", 1)
+
+    def test_default_shows_every_steam_frame(self):
+        self.sender.send_rgb(self.STEAM)
+        self.assertEqual(self.fanout.frames[-1], self.STEAM_OUT)
+        self.assertEqual(self.manager.base, self.STEAM_OUT)
+        self.assertFalse(self.sender.base_hidden)
+
+    def test_the_effect_can_be_hidden(self):
+        self.config.hide_steam_effect = True
+        self.sender.send_rgb(self.STEAM)
+        self.assertEqual(self.fanout.frames[-1], self.BLACK)
+        self.assertTrue(self.sender.base_hidden)
+
+    def test_the_download_bar_is_not_the_effect(self):
+        """Each switch only silences its own picture."""
+        self.config.hide_steam_effect = True
+        self.sender.send_rgb(self.STEAM)
+        self.paint()
+        self.assertFalse(self.sender.base_hidden)
+        self.assertEqual(self.fanout.frames[-1], self.STEAM_OUT)
+
+    def test_the_effect_survives_when_only_the_download_is_hidden(self):
+        self.config.hide_download_progress = True
+        self.sender.send_rgb(self.STEAM)
+        self.assertEqual(self.fanout.frames[-1], self.STEAM_OUT)
+        self.paint()
+        self.assertEqual(self.fanout.frames[-1], self.BLACK)
+
+    def test_a_single_write_is_never_read_as_a_download(self):
+        self.config.hide_download_progress = True
+        for batch in (1, 2):
+            self.now[0] += 1.0
+            self.sender.send_rgb(self.STEAM, "normal", batch)
+            self.assertEqual(self.fanout.frames[-1], self.STEAM_OUT)
+
+    def test_a_repaint_stream_of_any_rate_counts_as_a_download(self):
+        # 30 fps is the slowest plausible bar; the window must catch it.
+        self.config.hide_download_progress = True
+        for _ in range(4):
+            self.now[0] += 0.033
+            self.sender.send_rgb(self.STEAM, "manual", 1)
+        self.assertTrue(self.sender.base_hidden)
+
+    def test_the_download_window_expires_on_its_own(self):
+        """A stalled-then-finished bar must not stay classified forever."""
+        self.config.hide_download_progress = True
+        self.paint()
+        self.assertTrue(self.sender.base_hidden)
+        self.now[0] += 1.0
+        self.assertTrue(self.sender.refresh())
+        self.assertEqual(self.fanout.frames[-1], self.STEAM_OUT)
+
+    def test_an_animated_effect_is_classified_as_the_effect(self):
+        self.config.hide_download_progress = True
+        self.sender.send_rgb(self.STEAM, "breath", 40)
+        self.assertEqual(self.fanout.frames[-1], self.STEAM_OUT)
+        self.config.hide_steam_effect = True
+        self.assertTrue(self.sender.offer_frame(self.STEAM, "breath", 40))
+
+    def test_hiding_alone_does_not_dark_the_silence_twice(self):
+        self.config.hide_steam_effect = True
+        self.sender.send_rgb(self.STEAM)
+        sent = len(self.fanout.frames)
+        # Steam republishing the same colour must not add frames of its
+        # own: the stand-in is already on the strip.
+        for _ in range(5):
+            self.now[0] += 1.0
+            self.sender.send_rgb(self.STEAM)
+        self.assertEqual(len(self.fanout.frames), sent)
+
+    def test_refresh_brings_the_picture_back_without_a_new_frame(self):
+        self.config.hide_steam_effect = True
+        self.sender.send_rgb(self.STEAM)
+        self.config.hide_steam_effect = False
+        self.assertTrue(self.sender.refresh())
+        self.assertEqual(self.fanout.frames[-1], self.STEAM_OUT)
+        # Nothing left to do once the decision is stable again.
+        self.assertFalse(self.sender.refresh())
+
+    def test_switching_the_audio_layer_off_releases_the_picture(self):
+        self.config.hide_steam_effect = True
+        self.sender.send_rgb(self.STEAM)
+        self.config.audio_enabled = False
+        self.assertTrue(self.sender.refresh())
+        self.assertEqual(self.fanout.frames[-1], self.STEAM_OUT)
+
+    def test_nothing_is_hidden_while_the_policy_is_off(self):
+        self.config.hide_steam_effect = True
+        self.config.hide_download_progress = True
+        self.config.mode = MODE_OFF
+        self.sender.send_rgb(self.STEAM)
+        self.assertEqual(self.fanout.frames[-1], self.STEAM_OUT)
+
+    def test_steams_own_blackout_is_forgotten(self):
+        self.config.hide_steam_effect = True
+        self.sender.send_rgb(self.STEAM)
+        self.sender.blank()
+        self.assertEqual(self.fanout.frames[-1], self.BLACK)
+        # A later hide must not resurrect the picture Steam switched off.
+        self.config.hide_steam_effect = False
+        self.assertFalse(self.sender.refresh())
+        self.assertEqual(self.fanout.frames[-1], self.BLACK)
+
+    def test_refresh_leaves_a_suspended_strip_dark(self):
+        self.config.hide_steam_effect = True
+        self.sender.send_rgb(self.STEAM)
+        self.manager.trigger(EVENT_SUSPEND, now=0.0)
+        self.now[0] = 2.0
+        self.manager.compose()
+        self.config.hide_steam_effect = False
+        self.assertFalse(self.sender.refresh())
+        self.assertEqual(self.fanout.frames[-1], self.BLACK)
+
+    def test_the_audio_bars_keep_their_black_background(self):
+        self.config.hide_steam_effect = True
+        self.manager.update_audio(0.9, 1.0, now=0.0)
+        self.sender.send_rgb(self.STEAM)
+        self.assertTrue(any(max(pixel) > 0 for pixel in self.fanout.frames[-1]))
+        self.assertTrue(self.sender.base_hidden)
+
+    def test_the_ticker_restores_the_picture_without_a_new_frame(self):
+        """A static colour is published once: waiting is not an option."""
+        from steamos_wled_bridge import OverlayTicker
+
+        self.config.hide_steam_effect = True
+        ticker = OverlayTicker(self.sender, self.manager)
+        self.sender.send_rgb(self.STEAM)
+        self.assertEqual(self.fanout.frames[-1], self.BLACK)
+
+        self.config.hide_steam_effect = False
+        ticker._tick()
+        self.assertEqual(self.fanout.frames[-1], self.STEAM_OUT)
+
+    def test_a_running_renderer_is_silenced_too(self):
+        """Breath/rainbow keep drawing after the switch is flipped."""
+        self.sender.send_rgb(self.STEAM, "breath")
+        self.sender.send_rendered([(0, 255, 0)] * 17)
+        self.assertEqual(self.fanout.frames[-1], [(0, 255, 0)] * 4)
+
+        self.config.hide_steam_effect = True
+        sent = len(self.fanout.frames)
+        self.sender.send_rendered([(0, 255, 0)] * 17)
+        self.assertEqual(len(self.fanout.frames), sent)
+
+        # Switching the hide off lets the animation through again.
+        self.config.hide_steam_effect = False
+        self.sender.send_rendered([(0, 255, 0)] * 17)
+        self.assertEqual(self.fanout.frames[-1], [(0, 255, 0)] * 4)
 
 
 class TestPreviewPayload(unittest.TestCase):

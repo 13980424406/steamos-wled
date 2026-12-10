@@ -80,6 +80,8 @@ DEFAULTS = {
     "temp_threshold_hot": "80",
     "temp_indicator_leds": "0",
     "audio_overlay": "false",
+    "hide_steam_effect": "false",
+    "hide_download_progress": "false",
     "audio_mode": "gradient",
     "audio_direction": "ltr",
     "audio_release": "0.8",
@@ -147,13 +149,17 @@ def parse_rgb(text):
     return tuple(channels)
 
 
-def audio_control_states(mode, beat_flash=True, palette="spectrum"):
+def audio_control_states(mode, beat_flash=True, palette="spectrum",
+                         audio_enabled=True):
     """Return ``{control_key: enabled}`` for the audio settings of a mode.
 
     Pure function so it can be tested without a display; the manager only
     applies the result to widget states. The master switch is deliberately
     not part of this: with the audio layer off everything is inert, but
-    greying the whole tab out would look broken instead of helpful.
+    greying the whole tab out would look broken instead of helpful. The
+    two "hide Steam" switches are the exception: they are children of the
+    master switch and would produce a permanently dark strip on their own,
+    so they really do follow it.
     """
     spectrum = mode == "spectrum"
     beat = mode not in BEAT_MODE_EXCEPTIONS
@@ -164,6 +170,10 @@ def audio_control_states(mode, beat_flash=True, palette="spectrum"):
     states = {
         "audio_overlay": True,
         "audio_mode": True,
+        # What Steam shows during the silences only exists while the audio
+        # layer is the thing replacing it.
+        "hide_steam_effect": bool(audio_enabled),
+        "hide_download_progress": bool(audio_enabled),
         # The hold time decides when the strip is handed back to Steam, so
         # it applies to every mode.
         "audio_release": True,
@@ -203,6 +213,7 @@ EXTRA_SETTINGS = (
     "temp_overlay", "temp_threshold_warm", "temp_threshold_hot",
     "temp_indicator_leds",
     "audio_overlay", "audio_mode", "audio_direction", "audio_release",
+    "hide_steam_effect", "hide_download_progress",
     "audio_palette",
     "spectrum_agc", "spectrum_attack", "spectrum_release",
     "audio_peak_hold", "audio_peak_fall",
@@ -490,6 +501,11 @@ class Manager(tk.Tk):
         self.temp_hot = tk.StringVar()
         self.temp_indicator = tk.StringVar()
         self.audio_enabled = tk.BooleanVar(value=False)
+        # Children of the audio layer: they decide whether Steam's own
+        # picture may be seen during the silences, so they are meaningless
+        # (and greyed) while the audio layer is off.
+        self.hide_effect = tk.BooleanVar(value=False)
+        self.hide_download = tk.BooleanVar(value=False)
         self.audio_mode = tk.StringVar()
         self._audio_mode_value = "gradient"
         self.audio_direction = tk.StringVar()
@@ -686,9 +702,8 @@ class Manager(tk.Tk):
         self.audio_enabled_check.configure(
             command=self._audio_overlay_toggled)
         row += 1
-        self.audio_mode_combo = self._code_combo(
-            parent, row, "audio_mode", self.audio_mode,
-            AUDIO_MODE_CODES, "audio_")
+        self.hide_effect_check, self.hide_download_check, \
+            self.audio_mode_combo = self._audio_master_row(parent, row)
         self.audio_mode_combo.bind(
             "<<ComboboxSelected>>", self._audio_mode_changed)
 
@@ -711,6 +726,37 @@ class Manager(tk.Tk):
         ttk.Label(parent, textvariable=self.live_status, wraplength=560,
                   justify="left").grid(row=row + 2, column=0, columnspan=2,
                                        sticky="w", pady=(6, 0))
+
+    def _audio_master_row(self, parent, row):
+        """The two "hide Steam" switches and the display mode, on one line.
+
+        Both switches are children of the master checkbox above them: they
+        only mean anything while the audio layer owns the strip, because
+        they decide what shows through during the silences. Sharing the
+        line the display-mode combo used to hold alone keeps the master
+        block the same height as before instead of adding two rows to a
+        page that is already dense.
+        """
+        frame = ttk.Frame(parent)
+        frame.grid(row=row, column=0, columnspan=2, sticky="ew")
+        hide_effect = ttk.Checkbutton(
+            frame, variable=self.hide_effect,
+            command=self._schedule_live_preview)
+        self._add_text_widget("hide_steam_effect", hide_effect)
+        hide_effect.grid(row=0, column=0, sticky="w", pady=4)
+        hide_download = ttk.Checkbutton(
+            frame, variable=self.hide_download,
+            command=self._schedule_live_preview)
+        self._add_text_widget("hide_download_progress", hide_download)
+        hide_download.grid(row=0, column=1, sticky="w", padx=(14, 0), pady=4)
+        self._add_text_widget("audio_mode", ttk.Label(frame)).grid(
+            row=0, column=2, sticky="e", padx=(20, 6), pady=4)
+        combo = ttk.Combobox(frame, textvariable=self.audio_mode,
+                             state="readonly", width=10)
+        combo.grid(row=0, column=3, sticky="w", pady=4)
+        combo._steamos_wled_codes = AUDIO_MODE_CODES
+        combo._steamos_wled_prefix = "audio_"
+        return hide_effect, hide_download, combo
 
     def _build_regular_page(self, parent):
         row = 0
@@ -1050,6 +1096,8 @@ class Manager(tk.Tk):
         return {
             "audio_overlay": self.audio_enabled_check,
             "audio_mode": self.audio_mode_combo,
+            "hide_steam_effect": self.hide_effect_check,
+            "hide_download_progress": self.hide_download_check,
             "audio_direction": self.audio_direction_combo,
             "audio_release": self.audio_release_entry,
             "audio_palette": self.audio_palette_combo,
@@ -1087,7 +1135,8 @@ class Manager(tk.Tk):
         widgets = self._audio_control_widgets()
         states = audio_control_states(self._audio_mode_value,
                                       self.beat_enabled.get(),
-                                      self._audio_palette_value)
+                                      self._audio_palette_value,
+                                      self.audio_enabled.get())
         self.advanced_mode_hint.set(translate(
             self.language, "advanced_mode_hint",
             mode=translate(self.language, "audio_" + self._audio_mode_value)))
@@ -1185,6 +1234,9 @@ class Manager(tk.Tk):
         """The audio settings the running bridge should adopt right now."""
         return {
             "audio_overlay": "true" if self.audio_enabled.get() else "false",
+            "hide_steam_effect": "true" if self.hide_effect.get() else "false",
+            "hide_download_progress": (
+                "true" if self.hide_download.get() else "false"),
             "audio_mode": self._audio_mode_value,
             "audio_direction": self._audio_direction_value,
             "audio_release": "%g" % _as_float(self.audio_release.get(), 0.8),
@@ -1450,6 +1502,10 @@ class Manager(tk.Tk):
         self.temp_hot.set(settings.get("temp_threshold_hot", "80"))
         self.temp_indicator.set(settings.get("temp_indicator_leds", "0"))
         self.audio_enabled.set(_as_bool(settings.get("audio_overlay"), False))
+        self.hide_effect.set(
+            _as_bool(settings.get("hide_steam_effect"), False))
+        self.hide_download.set(
+            _as_bool(settings.get("hide_download_progress"), False))
         audio_mode = settings.get("audio_mode", "gradient").lower()
         self._audio_mode_value = (
             audio_mode if audio_mode in AUDIO_MODE_CODES else "gradient"
@@ -1542,6 +1598,8 @@ class Manager(tk.Tk):
             "temp_threshold_hot": self.temp_hot.get(),
             "temp_indicator_leds": self.temp_indicator.get(),
             "audio_overlay": self.audio_enabled.get(),
+            "hide_steam_effect": self.hide_effect.get(),
+            "hide_download_progress": self.hide_download.get(),
             "audio_mode": self._audio_mode_value,
             "audio_direction": self._audio_direction_value,
             "audio_release": self.audio_release.get(),
@@ -1759,6 +1817,10 @@ class Manager(tk.Tk):
             str(validated["temp_indicator_leds"]),
             "--audio-overlay",
             "on" if validated["audio_overlay"] else "off",
+            "--hide-steam-effect",
+            "on" if validated["hide_steam_effect"] else "off",
+            "--hide-download-progress",
+            "on" if validated["hide_download_progress"] else "off",
             "--audio-mode",
             validated["audio_mode"],
             "--audio-direction",

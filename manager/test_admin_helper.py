@@ -13,6 +13,37 @@ from manager import i18n
 from manager import steamos_wled_manager
 
 
+class HelperCliTests(unittest.TestCase):
+    """The manager builds this command line; a renamed flag must fail here."""
+
+    ARGV = [
+        "apply", "--language", "en",
+        "--output-mode", "wled",
+        "--wled-host", "192.168.1.50",
+        "--wled-port", "21324",
+        "--num-leds", "17",
+        "--usb-device", "/dev/ttyACM0",
+        "--usb-baud", "115200",
+        "--usb-protocol", "adalight",
+        "--hide-steam-effect", "on",
+        "--hide-download-progress", "off",
+    ]
+
+    def test_the_hide_switches_reach_the_helper_as_booleans(self):
+        captured = {}
+
+        def fake_apply(settings, **kwargs):
+            captured.update(settings)
+
+        with mock.patch.object(admin_helper, "_require_root",
+                               lambda language="zh": None), \
+                mock.patch.object(admin_helper, "apply_settings", fake_apply):
+            admin_helper.main(list(self.ARGV))
+
+        self.assertIs(captured["hide_steam_effect"], True)
+        self.assertIs(captured["hide_download_progress"], False)
+
+
 class ValidateSettingsTests(unittest.TestCase):
     def setUp(self):
         self.settings = {
@@ -107,8 +138,8 @@ class ValidateSettingsTests(unittest.TestCase):
              "温度阈值"),
             ({"temp_indicator_leds": "999"}, "灯珠数"),
             ({"audio_release": "60"}, "保持时间"),
-            ({"audio_mode": "rainbow"}, "VU 模式"),
-            ({"audio_direction": "diagonal"}, "VU 方向"),
+            ({"audio_mode": "rainbow"}, "显示模式"),
+            ({"audio_direction": "diagonal"}, "流水方向"),
             ({"audio_palette": "rainbow"}, "频谱配色"),
             ({"spectrum_agc": "turbo"}, "自动增益"),
             ({"beat_sensitivity": "1.0"}, "节拍灵敏度"),
@@ -286,6 +317,27 @@ class ValidateSettingsTests(unittest.TestCase):
                 self.assertIn(translate(
                     "zh", "audio_color_invalid",
                     setting="audio_color_low", value=value), message)
+
+    def test_the_hide_switches_are_validated_and_written(self):
+        result = admin_helper.validate_settings(dict(
+            self.settings, hide_steam_effect="on",
+            hide_download_progress="off"))
+        self.assertTrue(result["hide_steam_effect"])
+        self.assertFalse(result["hide_download_progress"])
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(
+            admin_helper._config_bytes(result, b"").decode("utf-8"))
+        self.assertEqual(
+            parser.get("steamos-wled", "hide_steam_effect"), "true")
+        self.assertEqual(
+            parser.get("steamos-wled", "hide_download_progress"), "false")
+
+    def test_a_bad_hide_switch_is_rejected(self):
+        for key in ("hide_steam_effect", "hide_download_progress"):
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError):
+                    admin_helper.validate_settings(
+                        dict(self.settings, **{key: "maybe"}))
 
     def test_audio_user_is_not_a_setting_any_more(self):
         result = admin_helper.validate_settings(

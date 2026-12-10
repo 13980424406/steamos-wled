@@ -132,6 +132,29 @@ class SettingsParityTests(unittest.TestCase):
                 self.assertFalse(
                     audio_control_states(mode)["audio_solid_color"])
 
+    def test_the_hide_switches_are_known_on_every_side(self):
+        for key in ("hide_steam_effect", "hide_download_progress"):
+            with self.subTest(key=key):
+                self.assertIn(key, DEFAULTS)
+                self.assertIn(key, EXTRA_SETTINGS)
+                self.assertIn(key, OVERLAY_DEFAULTS)
+                self.assertIn(key, overlays.AUDIO_RUNTIME_KEYS)
+                self.assertIn(key, audio_control_states("gradient"))
+
+    def test_the_hide_switches_follow_the_audio_master(self):
+        # They only make sense while the audio layer is the thing covering
+        # Steam's picture, so the manager greys them out with it.
+        for key in ("hide_steam_effect", "hide_download_progress"):
+            with self.subTest(key=key):
+                self.assertTrue(audio_control_states(
+                    "gradient", audio_enabled=True)[key])
+                self.assertFalse(audio_control_states(
+                    "gradient", audio_enabled=False)[key])
+                # ... whatever the display mode is.
+                for mode in AUDIO_MODE_CODES:
+                    self.assertFalse(audio_control_states(
+                        mode, audio_enabled=False)[key])
+
 
 if __name__ == "__main__":
     unittest.main()

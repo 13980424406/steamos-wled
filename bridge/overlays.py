@@ -44,6 +44,10 @@ PRIORITY_RESUME = 90
 PRIORITY_ACHIEVEMENT = 80
 PRIORITY_NOTIFICATION = 70
 PRIORITY_USER = 60
+# Temperature outranks audio: a hot CPU is rare, short-lived and worth
+# acting on, while the audio bars are a decoration that will still be
+# there once the machine cools down again.
+PRIORITY_TEMPERATURE = 55
 PRIORITY_STATE = 50
 
 EVENT_BOOT = "boot"
@@ -65,6 +69,12 @@ GOVERNING_STEAM = "steam"
 # be accepted yet ignored, or converted by the wrong branch.
 AUDIO_SPEC = {
     "audio_overlay": ("bool", "audio_enabled", None),
+    # What the strip shows while the audio layer owns it: Steam's own
+    # picture keeps arriving underneath, and these two say whether it may
+    # still be seen during the silences. They sit in this table so a
+    # toggle in the manager applies live, without a restart.
+    "hide_steam_effect": ("bool", "hide_steam_effect", None),
+    "hide_download_progress": ("bool", "hide_download_progress", None),
     "audio_threshold": ("number", "audio_threshold", None),
     "audio_release": ("number", "audio_release", None),
     "audio_mode": ("choice", "audio_mode",
@@ -641,6 +651,10 @@ class OverlayConfig(object):
         self.temp_indicator_leds = 0
 
         self.audio_enabled = False
+        # Only meaningful while the audio layer covers the strip, so both
+        # default to showing Steam: every existing config keeps its look.
+        self.hide_steam_effect = False
+        self.hide_download_progress = False
         self.audio_threshold = 0.02
         self.audio_release = 0.8
         self.audio_mode = "gradient"
@@ -752,6 +766,11 @@ class OverlayConfig(object):
 
         config.audio_enabled = _to_bool(
             mapping.get("audio_overlay"), config.audio_enabled)
+        config.hide_steam_effect = _to_bool(
+            mapping.get("hide_steam_effect"), config.hide_steam_effect)
+        config.hide_download_progress = _to_bool(
+            mapping.get("hide_download_progress"),
+            config.hide_download_progress)
         config.audio_threshold = _to_float(
             mapping.get("audio_threshold"), config.audio_threshold, 0.0, 1.0)
         config.audio_release = _to_float(
@@ -856,7 +875,7 @@ class OverlayManager(object):
         self._events = {}
         self._states = {
             STATE_TEMPERATURE: _Layer(
-                STATE_TEMPERATURE, PRIORITY_STATE, None, "state"),
+                STATE_TEMPERATURE, PRIORITY_TEMPERATURE, None, "state"),
             STATE_AUDIO: _Layer(
                 STATE_AUDIO, PRIORITY_STATE, None, "state"),
         }
@@ -917,6 +936,10 @@ class OverlayManager(object):
 
         current = {
             "audio_overlay": "true" if self.config.audio_enabled else "false",
+            "hide_steam_effect": (
+                "true" if self.config.hide_steam_effect else "false"),
+            "hide_download_progress": (
+                "true" if self.config.hide_download_progress else "false"),
             "audio_threshold": self.config.audio_threshold,
             "audio_release": self.config.audio_release,
             "audio_mode": self.config.audio_mode,

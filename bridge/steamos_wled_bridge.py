@@ -50,6 +50,7 @@ except ImportError:
     UsbSerialOutput = None
 
 from overlays import GOVERNING_STEAM, OverlayConfig, OverlayManager
+from overlays import MODE_OFF
 from overlays import EVENT_BOOT, EVENT_SHUTDOWN
 from events import (
     DEFAULT_SOCKET,
@@ -88,6 +89,11 @@ HDR_FIELDS = [
 
 EFFECT_NAMES = ["patrol", "breath", "factory", "normal", "off", "rainbow", "demo", "manual"]
 EFFECT_MANUAL = EFFECT_NAMES.index("manual")
+
+# Effects Steam paints by writing whole frames itself, rather than by
+# asking us to run an animation: only these can carry the download bar,
+# which is why the gate classifies within them and nowhere else.
+DOWNLOAD_EFFECTS = ("manual", "normal")
 
 RENDER_FPS = 40
 RENDER_INTERVAL = 1.0 / RENDER_FPS
@@ -130,6 +136,8 @@ OVERLAY_DEFAULTS = {
     "temp_release": "2.0",
     "temp_indicator_leds": "0",
     "audio_overlay": "false",
+    "hide_steam_effect": "false",
+    "hide_download_progress": "false",
     "audio_threshold": "0.02",
     "audio_release": "0.8",
     "audio_mode": "gradient",
@@ -275,6 +283,87 @@ def remap_rgb(rgb: list, output_leds: int):
     return result
 
 
+class BaseGate:
+    """Stands in for Steam's picture while our audio layer owns the strip.
+
+    Steam always shows exactly one thing: the effect chosen in its own
+    settings, or, while a download runs, a progress bar it repaints
+    hundreds of times a second. Both keep arriving underneath the audio
+    bars, and both become visible again the moment the audio layer
+    releases (``audio_release``, 0.8 s by default). The two switches this
+    gate implements decide whether that is allowed to happen.
+
+    Telling the two apart: the progress bar is *repainted*, so frames keep
+    arriving, while a colour is announced once. Animated effects
+    (``breath``, ``rainbow``, ...) come as a single frame too - Steam
+    hands those to a renderer of ours instead of streaming them - so they
+    always count as "the effect". Anything that streams at least
+    ``DOWNLOAD_FRAMES`` in ``DOWNLOAD_HOLD`` seconds is a download.
+
+    The gate never touches the overlays: it only decides what Steam's
+    picture is worth, so the ticker keeps composing audio bars on top.
+    """
+
+    # A repaint stream, not a rate: a stalled progress bar is repainted
+    # just as often as a moving one, which is exactly what distinguishes
+    # it from the one-off write that sets a colour.
+    DOWNLOAD_FRAMES = 3
+    DOWNLOAD_HOLD = 0.1
+
+    def __init__(self, overlays, clock=time.monotonic):
+        self.overlays = overlays
+        self._clock = clock
+        self._pixels = []
+        self._recent = []
+        self.known = False
+        # True while the strip is showing the black stand-in instead of
+        # Steam's picture; the frame loop and the ticker both consult it.
+        self.applied = False
+
+    def offer(self, pixels, effect, batch_frames):
+        """Record one Steam frame and report whether it must stay hidden."""
+        self._pixels = list(pixels)
+        self.known = True
+        if effect in DOWNLOAD_EFFECTS:
+            now = self._clock()
+            self._recent = [stamp for stamp in self._recent
+                            if now - stamp <= self.DOWNLOAD_HOLD]
+            self._recent.extend([now] * max(1, batch_frames))
+            # Bounded: only the verdict matters, not the history.
+            self._recent = self._recent[-(self.DOWNLOAD_FRAMES * 2):]
+        else:
+            self._recent = []
+        return self.hidden()
+
+    def painting(self):
+        """Whether Steam is repainting the strip right now."""
+        now = self._clock()
+        return sum(1 for stamp in self._recent
+                   if now - stamp <= self.DOWNLOAD_HOLD) >= self.DOWNLOAD_FRAMES
+
+    def hidden(self):
+        """Whether the newest Steam picture should be kept off the strip."""
+        config = self.overlays.config
+        # With the audio layer off nothing would ever cover the black
+        # stand-in, and with the policy off no overlay is drawn at all:
+        # either way the strip would stay dark for good.
+        if not config.audio_enabled or config.mode == MODE_OFF:
+            return False
+        return bool(config.hide_download_progress if self.painting()
+                    else config.hide_steam_effect)
+
+    def reset(self):
+        """Forget the picture: Steam itself turned the strip off."""
+        self._pixels = []
+        self._recent = []
+        self.known = False
+        self.applied = False
+
+    @property
+    def pixels(self):
+        return list(self._pixels)
+
+
 class RoutedSender:
     """Adapter used by effect renderers and the main frame loop.
 
@@ -289,18 +378,96 @@ class RoutedSender:
     woke up (a breath renderer keeps posting frames while it sleeps).
     """
 
-    def __init__(self, fanout, output_leds, overlays=None):
+    def __init__(self, fanout, output_leds, overlays=None, clock=None):
         self.fanout = fanout
         self.output_leds = output_leds
         self.overlays = overlays
+        self.gate = (BaseGate(overlays, clock or time.monotonic)
+                     if overlays is not None else None)
 
-    def send_rgb(self, rgb):
+    def send_rgb(self, rgb, effect="manual", batch_frames=1):
         """A frame written by Steam: becomes the base, then compose."""
         pixels = remap_rgb(rgb, self.output_leds)
+        if self.overlays is None or self.gate is None:
+            self.fanout.send_pixels(self._padded(pixels))
+            return
+        was_hidden = self.gate.applied
+        hidden = self.gate.offer(pixels, effect, batch_frames)
+        if hidden != was_hidden:
+            # The decision flipped: one frame either way, no need to
+            # repaint the picture we were asked to keep off the strip.
+            self._apply_base(hidden)
+            return
+        if hidden:
+            return
+        self.overlays.set_base(pixels)
+        frame = self.overlays.compose()
+        if frame is not None:
+            self.fanout.send_pixels(self._padded(frame))
+
+    def offer_frame(self, rgb, effect, batch_frames=1):
+        """Record a Steam frame without drawing it; returns ``hidden``.
+
+        Used by the animated-effect branch, whose frames are drawn by a
+        renderer of ours and must not go through ``send_rgb``.
+        """
+        if self.overlays is None or self.gate is None:
+            return False
+        pixels = remap_rgb(rgb, self.output_leds)
+        was_hidden = self.gate.applied
+        hidden = self.gate.offer(pixels, effect, batch_frames)
+        if hidden != was_hidden:
+            self._apply_base(hidden)
+        return hidden
+
+    def blank(self):
+        """Steam turned its own strip off: go black and forget the picture."""
+        if self.gate is not None:
+            self.gate.reset()
+        pixels = [(0, 0, 0)] * self.output_leds
         if self.overlays is None:
             self.fanout.send_pixels(self._padded(pixels))
             return
         self.overlays.set_base(pixels)
+        frame = self.overlays.compose()
+        if frame is not None:
+            self.fanout.send_pixels(self._padded(frame))
+
+    def refresh(self):
+        """Re-apply a standing hide decision, without a new Steam frame.
+
+        Needed because a static colour is published once: flipping the
+        switch off (or turning the audio layer off) has to bring the last
+        picture back on its own, or the strip would stay black until
+        Steam happened to say something again.
+        """
+        gate = self.gate
+        if gate is None or not gate.known:
+            return False
+        if self.overlays.blackout:
+            # A slept-through strip must stay dark until something wakes
+            # it; this is not the place to relight it.
+            return False
+        hidden = gate.hidden()
+        if hidden == gate.applied:
+            return False
+        self._apply_base(hidden)
+        return True
+
+    @property
+    def base_hidden(self):
+        return self.gate is not None and self.gate.applied
+
+    def _apply_base(self, hidden):
+        gate = self.gate
+        gate.applied = hidden
+        if hidden:
+            base = [(0, 0, 0)] * self.output_leds
+        else:
+            base = gate.pixels
+        if not base:
+            return
+        self.overlays.set_base(base)
         frame = self.overlays.compose()
         if frame is not None:
             self.fanout.send_pixels(self._padded(frame))
@@ -310,6 +477,12 @@ class RoutedSender:
         pixels = remap_rgb(rgb, self.output_leds)
         if self.overlays is None:
             self.fanout.send_pixels(self._padded(pixels))
+            return
+        if self.gate is not None and self.gate.hidden():
+            # The renderer is animating the very picture the user asked to
+            # keep off the strip (breath, rainbow, patrol), and it keeps
+            # drawing after the switch is flipped until Steam says
+            # something new - so it is stopped here instead.
             return
         frame = self.overlays.compose(fallback=pixels)
         if frame is not None:
@@ -395,10 +568,20 @@ class OverlayTicker:
                     log.warning("Overlay tick failed (%d): %s", failures, exc)
 
     def _tick(self):
+        # A hidden Steam picture has to be re-checked even when Steam has
+        # nothing new to say: switching the hide off, or turning the audio
+        # layer off, must bring the last picture back on its own.
+        if self._refresh_base():
+            return
         governing = self.overlays.governing()
         was_overlay = self._was_overlay
         self._was_overlay = governing != GOVERNING_STEAM
         if governing == GOVERNING_STEAM and not was_overlay:
+            return
+        if governing == GOVERNING_STEAM and self._base_hidden():
+            # Nothing to compose: the strip is showing the black stand-in
+            # and no overlay is active. Repainting it 30 times a second
+            # would only cost packets.
             return
 
         frame = self.overlays.compose()
@@ -406,9 +589,22 @@ class OverlayTicker:
             self.sender.send_output(frame)
         elif was_overlay:
             # Handing the strip back when Steam has never published a
-            # frame (Steam closed, or audio/VU used on its own): blank it
-            # instead of freezing the last overlay frame forever.
+            # frame (Steam closed, or the audio layer used on its own):
+            # blank it instead of freezing the last overlay frame forever.
             self.sender.send_output([(0, 0, 0)] * self.sender.output_leds)
+
+    def _refresh_base(self):
+        """Let a real RoutedSender re-apply its gate; a stand-in has none."""
+        refresh = getattr(type(self.sender), "refresh", None)
+        if not callable(refresh):
+            return False
+        return bool(refresh(self.sender))
+
+    def _base_hidden(self):
+        hidden = getattr(type(self.sender), "base_hidden", None)
+        if not isinstance(hidden, property):
+            return False
+        return bool(hidden.fget(self.sender))
 
 
 # ---------------------------------------------------------------------------
@@ -1176,7 +1372,7 @@ def run(wled_host: str, wled_port: int, device_path: str,
                 if first_effect_idx < len(EFFECT_NAMES)
                 else "manual"
             )
-            if first_effect in ("manual", "normal"):
+            if first_effect in DOWNLOAD_EFFECTS:
                 frame_batch = read_coalesced_frames(
                     fd, num_leds, first_frame, first_time)
 
@@ -1203,6 +1399,7 @@ def run(wled_host: str, wled_port: int, device_path: str,
             header, rgb = frame_batch[-1][0]
             effect_idx = header["effect_index"]
             effect = EFFECT_NAMES[effect_idx] if effect_idx < len(EFFECT_NAMES) else "manual"
+            batch_frames = len(frame_batch)
 
             if not header["enabled"] or effect == "off":
                 # Only on the transition - Steam can keep writing frames
@@ -1215,12 +1412,12 @@ def run(wled_host: str, wled_port: int, device_path: str,
                     active_renderer.stop()
                     active_renderer = None
                 active_key = None
-                sender.send_rgb([(0, 0, 0)] * num_leds)
+                sender.blank()
                 continue
 
             idle_logged = False
 
-            if effect in ("manual", "normal"):
+            if effect in DOWNLOAD_EFFECTS:
                 # "normal" (Steam's "Solid Color") gets the same
                 # straight passthrough as "manual" - it's a static,
                 # non-animated color, and Steam writes the real per-LED
@@ -1238,13 +1435,22 @@ def run(wled_host: str, wled_port: int, device_path: str,
                     active_renderer.stop()
                     active_renderer = None
                 active_key = None
-                sender.send_rgb(rgb)
+                sender.send_rgb(rgb, effect, batch_frames)
                 continue
 
             # Animated effect - (re)start its renderer thread if the
             # effect or any of its parameters (including per-LED base
             # colors) changed since last time.
             key = header_key(header, rgb)
+            if sender.offer_frame(rgb, effect, batch_frames):
+                # The user asked for Steam's picture to stay hidden, so
+                # this animation must not run at all - it is exactly what
+                # they hid.
+                if active_renderer:
+                    active_renderer.stop()
+                    active_renderer = None
+                active_key = None
+                continue
             if key != active_key:
                 if active_renderer:
                     active_renderer.stop()

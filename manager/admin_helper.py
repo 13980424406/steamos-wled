@@ -57,6 +57,8 @@ OVERLAY_BOOLEAN_DEFAULTS = {
     "resume_animation": True,
     "temp_overlay": False,
     "audio_overlay": False,
+    "hide_steam_effect": False,
+    "hide_download_progress": False,
     "beat_flash": True,
 }
 
@@ -412,6 +414,8 @@ def _config_bytes(settings, original):
         "temp_threshold_hot": "%g" % settings["temp_threshold_hot"],
         "temp_indicator_leds": str(settings["temp_indicator_leds"]),
         "audio_overlay": _flag(settings["audio_overlay"]),
+        "hide_steam_effect": _flag(settings["hide_steam_effect"]),
+        "hide_download_progress": _flag(settings["hide_download_progress"]),
         "audio_mode": settings["audio_mode"],
         "audio_direction": settings["audio_direction"],
         "audio_release": "%g" % settings["audio_release"],
@@ -656,6 +660,9 @@ def main(argv=None):
     apply_parser.add_argument("--temp-threshold-hot", default="80")
     apply_parser.add_argument("--temp-indicator-leds", default="0")
     apply_parser.add_argument("--audio-overlay", choices=("on", "off"))
+    apply_parser.add_argument("--hide-steam-effect", choices=("on", "off"))
+    apply_parser.add_argument(
+        "--hide-download-progress", choices=("on", "off"))
     apply_parser.add_argument(
         "--audio-mode", choices=sorted(VALID_AUDIO_MODES),
         default="gradient",

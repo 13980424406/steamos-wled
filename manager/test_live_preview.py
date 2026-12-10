@@ -241,6 +241,18 @@ class PreviewPollTests(unittest.TestCase):
         pushed = set(self.window._audio_live_payload())
         self.assertEqual(sorted(pushed - set(overlays.AUDIO_RUNTIME_KEYS)), [])
 
+    def test_the_hide_switches_are_pushed_and_saved(self):
+        window = self.window
+        window.audio_enabled.set(True)
+        window.hide_effect.set(True)
+        window.hide_download.set(False)
+        payload = window._audio_live_payload()
+        self.assertEqual(payload["hide_steam_effect"], "true")
+        self.assertEqual(payload["hide_download_progress"], "false")
+        saved = window._settings()
+        self.assertTrue(saved["hide_steam_effect"])
+        self.assertFalse(saved["hide_download_progress"])
+
     def test_advanced_greying_follows_the_mode(self):
         from manager.i18n import translate
 
@@ -282,11 +294,40 @@ class PreviewPollTests(unittest.TestCase):
         self.assertEqual(len(window.level_notebook.tabs()), 2)
         # The switch and the mode selector are not inside either panel.
         self.assertIs(window.audio_enabled_check.master, window.audio_tab)
-        self.assertIs(window.audio_mode_combo.master, window.audio_tab)
+        self.assertIs(window.audio_mode_combo.master.master,
+                      window.audio_tab)
         self.assertIs(window.audio_direction_combo.master.master,
                       window.regular_page)
         self.assertIs(window.spectrum_gain_entry.master.master,
                       window.advanced_page)
+
+    def test_the_hide_switches_share_the_display_mode_line(self):
+        window = self.window
+        self.assertIs(window.hide_effect_check.master,
+                      window.audio_mode_combo.master)
+        self.assertIs(window.hide_download_check.master,
+                      window.audio_mode_combo.master)
+        # One row for all three, and it sits between the master switch
+        # and the panels, so the block does not grow.
+        self.assertEqual(int(window.hide_effect_check.grid_info()["row"]),
+                         int(window.audio_mode_combo.grid_info()["row"]))
+        self.assertEqual(int(window.hide_download_check.grid_info()["row"]),
+                         int(window.audio_mode_combo.grid_info()["row"]))
+        self.assertLess(int(window.audio_enabled_check.grid_info()["row"]),
+                        int(window.audio_mode_combo.master.grid_info()["row"]))
+        self.assertLess(int(window.audio_mode_combo.master.grid_info()["row"]),
+                        int(window.level_notebook.grid_info()["row"]))
+
+    def test_the_hide_switches_follow_the_master_switch(self):
+        window = self.window
+        window.audio_enabled.set(False)
+        window._audio_overlay_toggled()
+        self.assertEqual(self._state(window.hide_effect_check), "disabled")
+        self.assertEqual(self._state(window.hide_download_check), "disabled")
+        window.audio_enabled.set(True)
+        window._audio_overlay_toggled()
+        self.assertEqual(self._state(window.hide_effect_check), "normal")
+        self.assertEqual(self._state(window.hide_download_check), "normal")
 
     def test_temperature_is_a_tab_of_its_own(self):
         window = self.window
