@@ -12,6 +12,7 @@ import subprocess
 import threading
 import tkinter as tk
 from pathlib import Path
+from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
 try:
@@ -115,6 +116,14 @@ OVERLAY_MODE_CODES = ("preempt", "blend", "idle_only", "off")
 # naming; ``status_unknown`` covers an empty answer.
 SERVICE_STATES = ("active", "inactive", "failed", "activating",
                   "deactivating", "reloading")
+# Drop-down arrow plus the field's internal padding, in pixels: a combo
+# sized for its longest option has to leave room for them.
+COMBO_CHROME_PX = 28
+# The manager opens at one fixed size in both languages. Width is the
+# tight one: every label and combo has to fit inside it, which is why the
+# longest strings are kept short.
+WINDOW_WIDTH = 724
+WINDOW_HEIGHT = 664
 AUDIO_MODE_CODES = ("gradient", "solid", "pulse", "spectrum", "bass")
 AUDIO_PALETTE_CODES = ("spectrum", "hue", "ratio")
 SPECTRUM_AGC_CODES = ("off", "normal", "vivid", "lazy")
@@ -392,7 +401,7 @@ class ColourDialog(tk.Toplevel):
         preview_row = ttk.Frame(self)
         preview_row.grid(row=0, column=0, columnspan=4, sticky="w",
                          pady=(0, 8))
-        self._add_text(preview_row, "color_preview").grid(
+        self._label(preview_row, "color_preview").grid(
             row=0, column=0, sticky="w", padx=(0, 8))
         self.preview = tk.Canvas(preview_row, width=54, height=24,
                                  highlightthickness=1,
@@ -405,8 +414,8 @@ class ColourDialog(tk.Toplevel):
         self.channel_spins = []
         for index, key in enumerate(("color_red", "color_green",
                                      "color_blue")):
-            self._add_text(self, key).grid(row=1 + index, column=0,
-                                           sticky="w", pady=2)
+            self._label(self, key).grid(row=1 + index, column=0,
+                                        sticky="w", pady=2)
             spin = tk.Spinbox(
                 self, from_=0, to=255, width=5,
                 textvariable=self.channel_vars[index],
@@ -419,8 +428,8 @@ class ColourDialog(tk.Toplevel):
         for index, (key, top) in enumerate((
                 ("color_hue", 359), ("color_saturation", 100),
                 ("color_value", 100))):
-            self._add_text(self, key).grid(row=1 + index, column=2,
-                                           sticky="e", padx=(18, 6), pady=2)
+            self._label(self, key).grid(row=1 + index, column=2,
+                                        sticky="e", padx=(18, 6), pady=2)
             scale = ttk.Scale(self, from_=0, to=top, length=150,
                               command=self._scale_moved)
             scale.grid(row=1 + index, column=3, sticky="ew", pady=2)
@@ -429,7 +438,7 @@ class ColourDialog(tk.Toplevel):
         preset_row = ttk.Frame(self)
         preset_row.grid(row=4, column=0, columnspan=4, sticky="w",
                         pady=(10, 0))
-        self._add_text(preset_row, "color_presets").grid(
+        self._label(preset_row, "color_presets").grid(
             row=0, column=0, columnspan=6, sticky="w", pady=(0, 4))
         self.preset_buttons = []
         for index, preset in enumerate(self.PRESETS):
@@ -444,11 +453,10 @@ class ColourDialog(tk.Toplevel):
 
         buttons = ttk.Frame(self)
         buttons.grid(row=5, column=0, columnspan=4, sticky="e", pady=(12, 0))
-        self.cancel_button = ttk.Button(buttons, command=self._cancel)
-        self._add_text(self.cancel_button, "color_cancel")
+        self.cancel_button = self._button(buttons, "color_cancel",
+                                          self._cancel)
         self.cancel_button.grid(row=0, column=0, padx=(0, 6))
-        self.ok_button = ttk.Button(buttons, command=self._ok)
-        self._add_text(self.ok_button, "color_ok")
+        self.ok_button = self._button(buttons, "color_ok", self._ok)
         self.ok_button.grid(row=0, column=1)
         self.bind("<Return>", lambda _event: self._ok())
         self.bind("<Escape>", lambda _event: self._cancel())
@@ -467,9 +475,12 @@ class ColourDialog(tk.Toplevel):
             return
         self.geometry("+%d+%d" % (max(left, 0), max(top, 0)))
 
-    def _add_text(self, parent, key):
-        """A label or button whose text is the translated message."""
+    def _label(self, parent, key):
         return ttk.Label(parent, text=translate(self.language, key))
+
+    def _button(self, parent, key, command):
+        return ttk.Button(parent, text=translate(self.language, key),
+                          command=command)
 
     def set_rgb(self, colour):
         self._rgb = [clamp_channel(channel) for channel in colour]
@@ -621,7 +632,12 @@ class Manager(tk.Tk):
             self.language = load_language_preference()
         except (OSError, ValueError) as exc:
             self._language_preference_error = exc
-        self.minsize(620, 640)
+        # One window size for both languages: switching must not resize the
+        # window or reflow the form under the pointer. The width is also
+        # what the English labels have to fit in, so a longer one there
+        # would be truncated (a test guards this).
+        self.minsize(WINDOW_WIDTH, WINDOW_HEIGHT)
+        self.maxsize(WINDOW_WIDTH, WINDOW_HEIGHT)
         self.resizable(False, False)
         self._busy = False
         self._config_load_failed = False
@@ -773,6 +789,9 @@ class Manager(tk.Tk):
 
         self._status_key = "status_checking"
         self._status_values = {}
+        # The raw word from systemctl: translated at render time so a
+        # language switch can retranslate it.
+        self._status_state = None
         self.status = tk.StringVar()
         status_row = ttk.Frame(outer)
         status_row.grid(row=4, column=0, columnspan=2, sticky="ew",
@@ -1291,6 +1310,38 @@ class Manager(tk.Tk):
         combo._steamos_wled_prefix = prefix
         return combo
 
+    def _fit_combo(self, combo):
+        """Widen a read-only combo so its longest option is fully visible.
+
+        ``width`` is in average characters, and the labels are Chinese and
+        English: a number that fits ``By frequency`` clips
+        ``低音炮（低频全亮）``. Measuring the rendered text is the only way
+        to get both right.
+
+        Both catalogues are measured, not just the current language, so a
+        combo keeps one width when the language changes and the form does
+        not reflow under the pointer.
+        """
+        labels = [str(value) for value in (combo.cget("values") or ())]
+        codes = getattr(combo, "_steamos_wled_codes", None)
+        prefix = getattr(combo, "_steamos_wled_prefix", None)
+        if codes and prefix:
+            for language in LANGUAGE_NAMES:
+                labels.extend(translate(language, prefix + code)
+                              for code in codes)
+        if not labels:
+            return
+        try:
+            default = tkfont.nametofont("TkDefaultFont")
+            text = tkfont.nametofont("TkTextFont")
+        except tk.TclError:      # no display
+            return
+        unit = max(default.measure("0"), text.measure("0"), 1)
+        widest = max(max(default.measure(label), text.measure(label))
+                     for label in labels)
+        combo.configure(
+            width=max(8, (widest + COMBO_CHROME_PX) // unit + 1))
+
     def _check(self, parent, row, label, variable, column=0, columnspan=1,
                pady=4):
         widget = ttk.Checkbutton(parent, variable=variable)
@@ -1659,6 +1710,11 @@ class Manager(tk.Tk):
         )
         self.audio_agc.set(
             translate(self.language, f"agc_{self._audio_agc_value}"))
+        # The labels just changed language, so their width did too.
+        for combo in (self.output_mode_combo, self.overlay_mode_combo,
+                      self.audio_mode_combo, self.audio_direction_combo,
+                      self.audio_palette_combo, self.audio_agc_combo):
+            self._fit_combo(combo)
         # Not every state has a label of its own: the greying uses widget
         # state and styles, which survive a language switch, so refresh it
         # here to stay correct even before the config has been read.
@@ -1703,12 +1759,17 @@ class Manager(tk.Tk):
             )
 
     def _render_status(self):
+        values = dict(self._status_values)
+        if self._status_state is not None:
+            # Translated here, not when the answer arrived: the language
+            # can change long afterwards, and a cached word would stay in
+            # the language systemctl was polled in.
+            raw = self._status_state.strip()
+            values["state"] = (
+                service_state_label(raw, self.language) if raw
+                else translate(self.language, "status_unknown"))
         self.status.set(
-            translate(
-                self.language,
-                self._status_key,
-                **self._status_values,
-            )
+            translate(self.language, self._status_key, **values)
         )
 
     def _load_current(self):
@@ -1827,14 +1888,14 @@ class Manager(tk.Tk):
                 timeout=5,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
+            self._status_state = None
             self._status_key = "status_query_failed"
             self._status_values = {"detail": exc}
             self._render_status()
             return
-        state = result.stdout.strip() or translate(self.language, "status_unknown")
+        self._status_state = result.stdout.strip()
         self._status_key = "status"
-        self._status_values = {"state": service_state_label(
-            state, self.language)}
+        self._status_values = {}
         self._render_status()
 
     def _settings(self):

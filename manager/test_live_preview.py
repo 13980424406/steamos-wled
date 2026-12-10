@@ -155,12 +155,18 @@ class ColourDialogTests(unittest.TestCase):
 
         for language in ("zh", "en"):
             with self.subTest(language=language):
-                texts = self._texts(self._dialog(language))
+                dialog = self._dialog(language)
+                texts = self._texts(dialog)
                 for key in ("color_preview", "color_red", "color_green",
                             "color_blue", "color_hue", "color_saturation",
-                            "color_value", "color_presets", "color_ok",
-                            "color_cancel"):
+                            "color_value", "color_presets"):
                     self.assertIn(translate(language, key), texts)
+                # The buttons carry their own text: a label parked inside
+                # one would leave the button blank on screen.
+                self.assertEqual(dialog.ok_button.cget("text"),
+                                 translate(language, "color_ok"))
+                self.assertEqual(dialog.cancel_button.cget("text"),
+                                 translate(language, "color_cancel"))
 
     def test_the_dialog_opens_on_the_current_colour(self):
         dialog = self._dialog(colour=(10, 200, 30))
@@ -201,6 +207,65 @@ class ColourDialogTests(unittest.TestCase):
         self.assertEqual(clamp_channel(300), 255)
         self.assertEqual(clamp_channel("128"), 128)
         self.assertEqual(clamp_channel("nonsense"), 0)
+
+
+class ServiceStatusTests(unittest.TestCase):
+    """The status line combines a translated template with systemd's word."""
+
+    class FakeBox(object):
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+
+    def setUp(self):
+        import tkinter
+        import subprocess
+        from unittest import mock
+        from manager import steamos_wled_manager as manager_module
+
+        try:
+            tkinter.Tk().destroy()
+        except Exception as exc:
+            self.skipTest("tkinter unavailable: %s" % exc)
+        self.manager_module = manager_module
+        self.answer = subprocess.CompletedProcess(
+            ["systemctl"], 0, stdout="active\n", stderr="")
+        patches = (
+            mock.patch.object(manager_module, "messagebox", self.FakeBox()),
+            mock.patch.object(manager_module.Manager, "_load_current",
+                              lambda self: None),
+            mock.patch.object(manager_module, "load_language_preference",
+                              return_value="zh"),
+        )
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.window = manager_module.Manager()
+        self.addCleanup(self.window.destroy)
+
+    def _poll(self):
+        from unittest import mock
+
+        with mock.patch.object(self.manager_module.subprocess, "run",
+                               return_value=self.answer):
+            self.window._refresh_status()
+
+    def test_the_state_word_is_translated_and_retranslated(self):
+        window = self.window
+        self._poll()
+        self.assertIn("运行中", window.status.get())
+        self.assertNotIn("active", window.status.get())
+
+        window.language = "en"
+        window._apply_language()
+        self.assertIn("running", window.status.get())
+        self.assertNotIn("运行中", window.status.get())
+
+    def test_an_empty_answer_is_not_shown_as_blank(self):
+        from types import SimpleNamespace
+
+        self.answer = SimpleNamespace(stdout="", stderr="")
+        self._poll()
+        self.assertIn("未知", self.window.status.get())
 
 
 class PreviewPollTests(unittest.TestCase):
@@ -493,6 +558,24 @@ class PreviewPollTests(unittest.TestCase):
         window._apply_language()
         self.assertIn("Current display mode", window.advanced_mode_hint.get())
 
+    def test_the_service_state_follows_the_language(self):
+        """``systemctl`` answers in English: the word must be retranslated."""
+        window = self.window
+        window.language = "zh"
+        window._status_state = "active"
+        window._status_key = "status"
+        window._status_values = {}
+        window._apply_language()
+        self.assertIn("运行中", window.status.get())
+        # The raw word must not leak into the Chinese UI.
+        self.assertNotIn("active", window.status.get())
+
+        # Switching language must not leave the Chinese word behind.
+        window.language = "en"
+        window._apply_language()
+        self.assertIn("running", window.status.get())
+        self.assertNotIn("运行中", window.status.get())
+
     def test_a_window_first_built_in_english_is_fully_translated(self):
         """Constructor-time strings must follow the saved preference too."""
         from unittest import mock
@@ -511,6 +594,73 @@ class PreviewPollTests(unittest.TestCase):
                          translate("en", "tab_audio"))
         self.assertIn(translate("en", "policy_blend"),
                       window.overlay_mode_combo.cget("values"))
+
+    def test_the_window_keeps_one_size_in_both_languages(self):
+        """Switching language must not resize the window or clip a tab."""
+        from manager import steamos_wled_manager as manager_module
+
+        window = self.window
+        expected = "%dx%d" % (manager_module.WINDOW_WIDTH,
+                              manager_module.WINDOW_HEIGHT)
+        for language in ("zh", "en"):
+            window.language = language
+            window._apply_language()
+            window.update()
+            self.assertEqual(window.geometry().split("+")[0], expected)
+            for tab in (window.output_tab, window.events_tab,
+                        window.temperature_tab, window.audio_tab):
+                window.notebook.select(tab)
+                window.update()
+                with self.subTest(language=language, tab=str(tab)):
+                    self.assertLessEqual(tab.winfo_reqwidth(),
+                                         tab.winfo_width())
+
+    def test_no_combo_clips_its_longest_option(self):
+        """A width that fits "Gradient" clips "低音炮（低频全亮）"."""
+        from tkinter import font as tkfont
+        from manager import steamos_wled_manager as manager_module
+
+        window = self.window
+        default = tkfont.nametofont("TkDefaultFont")
+        text = tkfont.nametofont("TkTextFont")
+        unit = max(default.measure("0"), text.measure("0"), 1)
+
+        def combos(widget):
+            for child in widget.winfo_children():
+                if child.winfo_class() == "TCombobox":
+                    yield child
+                yield from combos(child)
+
+        for language in ("zh", "en"):
+            window.language = language
+            window._apply_language()
+            window.update()
+            for combo in combos(window):
+                values = combo.cget("values")
+                if not values:
+                    continue
+                widest = max(
+                    max(default.measure(str(value)),
+                        text.measure(str(value))) for value in values)
+                available = int(combo.cget("width")) * unit
+                with self.subTest(language=language,
+                                  values=values[0]):
+                    self.assertGreaterEqual(
+                        available, widest + manager_module.COMBO_CHROME_PX)
+
+    def test_the_display_mode_list_is_fully_readable(self):
+        from manager.i18n import translate
+
+        window = self.window
+        for language in ("zh", "en"):
+            window.language = language
+            window._apply_language()
+            window.update()
+            self.assertEqual(
+                window.audio_mode_combo.cget("values")[4],
+                translate(language, "audio_bass"))
+            # The longest option must be wider than the field, not clipped.
+            self.assertGreater(window.audio_mode_combo.winfo_reqwidth(), 120)
 
     def test_temperature_is_a_tab_of_its_own(self):
         window = self.window
