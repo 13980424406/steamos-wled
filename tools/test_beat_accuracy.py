@@ -103,10 +103,44 @@ class GrooveTests(unittest.TestCase):
 class DetectorRegressionTests(unittest.TestCase):
     """Cheap end-to-end checks so the detector cannot silently regress."""
 
-    def run_scenario(self, seconds=4.0, **options):
+    def run_scenario(self, seconds=4.0, legacy=False, **options):
         chunks, expected, _ = bench.scenario("x", seconds, **options)
-        detections, _ = bench.run(chunks)
+        detections, _ = bench.run(chunks, legacy=legacy)
         return bench.score(detections, expected)
+
+    def test_a_compressed_master_is_detected(self):
+        """The case the level-ratio gate could not see at all.
+
+        A compressor pins the low end, so its level barely moves between
+        chunks; only the shape of the spectrum changes on a hit.
+        """
+        result = self.run_scenario(seconds=8.0, bpm=124, pinned=0.55)
+        self.assertGreaterEqual(result["recall"], 0.9)
+        self.assertGreaterEqual(result["precision"], 0.9)
+
+    def test_the_new_detector_beats_the_old_one_on_a_compressed_master(self):
+        chunks, expected, _ = bench.scenario("x", 8.0, bpm=120, pinned=0.5,
+                                             bass=0.3)
+        old, _ = bench.run(chunks, legacy=True)
+        new, _ = bench.run(chunks)
+        self.assertLess(bench.score(old, expected)["recall"], 0.8)
+        self.assertGreater(bench.score(new, expected)["recall"], 0.9)
+
+    def test_the_new_detector_is_not_worse_on_any_real_groove(self):
+        """The rewrite has to earn its place: same audio, same scoring."""
+        for name, options in bench.GROOVES:
+            with self.subTest(groove=name):
+                chunks, parts = bench.groove(4.0, **options)
+                expected = parts["kicks"] + parts["bass"]
+                old, _ = bench.run(chunks, legacy=True)
+                new, _ = bench.run(chunks)
+                before = bench.score(old, expected, warmup=0.15,
+                                     bonus=parts["snares"])
+                after = bench.score(new, expected, warmup=0.15,
+                                    bonus=parts["snares"])
+                self.assertGreaterEqual(after["recall"],
+                                        before["recall"] - 0.05)
+                self.assertLessEqual(after["extras"], before["extras"] + 1)
 
     def run_groove(self, **options):
         chunks, parts = bench.groove(4.0, **options)

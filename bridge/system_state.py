@@ -22,6 +22,11 @@ import subprocess
 import threading
 import time
 
+try:
+    from .onset import OnsetDetector
+except ImportError:  # spawned as a script from the bridge directory
+    from onset import OnsetDetector
+
 log = logging.getLogger("steamos_wled_state")
 
 TEMP_PREFIX = "/sys/class/thermal"
@@ -73,38 +78,9 @@ LEVEL_RELEASE = 0.28
 LEVEL_PEAK_HOLD = 0.35
 LEVEL_PEAK_FALL_SECONDS = 3.0
 
-# Beat detection looks for a *rise* in the low end (an onset), measured on
-# the linear time-domain level: the dB-mapped spectrum saturates on any
-# loud mix, and then its chunk-to-chunk "flux" is jitter, which makes the
-# detector fire at its maximum rate for every song.
-BEAT_RELATIVE_FLOOR = 0.02
-BEAT_MIN_FLUX = 0.002
-BEAT_REFRACTORY = 0.18
-BEAT_DECAY = 0.90
-# A new hit only counts once the low end has risen clearly above its own
-# recent mean. A sustained note is not a drum: the 20 ms chunk RMS of a held
-# sine ripples by up to ~18 % (60 Hz is 1.2 cycles per chunk, so every chunk
-# integrates a different phase) and without this the detector fires at the
-# refractory limit, ~5.5 "beats" per second on a drone. Measured peak-to-mean
-# over 100 ms: held tones 40-110 Hz stay at 1.03-1.09, real hits never drop
-# below 1.41 (sparse kick over a continuous sub), so 1.25 separates them at
-# the strict end of the sensitivity range.
-BEAT_RISE_RATIO = 1.25
-BEAT_MEAN_CHUNKS = 5
-# The rise gate above is what actually refused compressed material: its low
-# end is pinned, so the ratio to the running mean never reaches 1.25 and no
-# beat fires at all. The gate therefore follows the sensitivity knob (which
-# is a threshold multiplier: 1.05 catches the most, 3.0 the least) between
-# a permissive 1.05 and the 1.25 above. 1.05 is also the ripple of a held
-# note, so the permissive end still does not flash on a drone.
-BEAT_MIN_RISE_RATIO = 1.05
-BEAT_MIN_SENSITIVITY = 1.05
-BEAT_MAX_SENSITIVITY = 3.0
-# A rise in a low end that is barely there is not a drum: hi-hats and hiss
-# leak a few percent into the low band, and with the permissive gate above
-# they would flash on every bar. 0.05 of the linear low-band level keeps a
-# quiet master working (a gain of 0.12 still reaches it) while hiss does not.
-BEAT_MIN_LEVEL = 0.05
+# How many 20 ms chunks of low-band level the tonality check keeps as a
+# reference when deciding whether a low end is wideband noise or music.
+BASS_HISTORY_CHUNKS = 5
 
 # The "bass" mode lights the whole strip on a loud low end. It measures the
 # low end in the time domain (two cascaded one-pole low passes, linear RMS)
@@ -731,6 +707,10 @@ class AudioMonitor(object):
                          if spectrum else None)
         self.beat_flash = beat_flash
         self.beat_sensitivity = _clamp(beat_sensitivity, 1.05, 3.0)
+        self.onset = OnsetDetector(
+            frame_seconds=AUDIO_CHUNK_SECONDS,
+            bands=SPECTRUM_BANDS,
+            sensitivity=self.beat_sensitivity)
         self.floor_db = floor_db
         self.ceiling_db = ceiling_db
         self.bass_threshold = _clamp(bass_threshold, 0.0, 0.9)
@@ -754,14 +734,7 @@ class AudioMonitor(object):
             -2.0 * math.pi * BASS_CUTOFF_HZ / AUDIO_SAMPLE_RATE)
         self._buffer = bytearray()
         self._clock = clock or time.monotonic
-        self._flux = 0.0
-        self._bass_previous = 0.0
-        self._bass_slow = 0.0
-        # Last 100 ms of low-band level, the reference a hit must rise above.
-        self._bass_history = collections.deque(maxlen=BEAT_MEAN_CHUNKS)
-        # Negative start: the first 20 ms of audio must be able to be a
-        # beat, otherwise every track loses its opening hit.
-        self._last_beat = -BEAT_REFRACTORY
+        self._bass_history = collections.deque(maxlen=BASS_HISTORY_CHUNKS)
         self._stop = threading.Event()
         self._thread = None
         self.level = 0.0
@@ -972,7 +945,7 @@ class AudioMonitor(object):
             # 0 disables the rejection entirely (for DJ sets played over a
             # loud noise bed, where the gate would keep the strip dark).
             clarity = 1.0 - (1.0 - clarity) * self.noise_guard
-        beat = self._detect_beat(bass_level, clarity)
+        beat = self._beat_strength(analyser, bass_level, clarity)
         self.last_beat = beat
         self._bass_gate(bass_level, clarity)
         self.overlays.update_audio(self.level, self.peak, spectrum=bands,
@@ -1157,6 +1130,17 @@ class AudioMonitor(object):
                 1.0, interval / self.bass_release)
         return self.bass
 
+    def _beat_strength(self, analyser, bass_level, clarity):
+        """One beat decision per chunk.
+
+        Split out so ``tools/beat_accuracy.py`` can replay the previous
+        detector against the same audio and keep a baseline for regressions.
+        """
+        if analyser is None:
+            return 0.0
+        return self.onset.push(analyser.raw_db, self._clock(),
+                               clarity=clarity, enabled=self.beat_flash)
+
     def update_settings(self, spectrum=None, agc=None, attack=None,
                         release=None, beat_flash=None, beat_sensitivity=None,
                         floor_db=None, ceiling_db=None,
@@ -1170,6 +1154,7 @@ class AudioMonitor(object):
         """
         if beat_sensitivity is not None:
             self.beat_sensitivity = _clamp(beat_sensitivity, 1.05, 3.0)
+            self.onset.set_sensitivity(self.beat_sensitivity)
         if beat_flash is not None:
             self.beat_flash = bool(beat_flash)
         if floor_db is not None:
@@ -1210,56 +1195,6 @@ class AudioMonitor(object):
             if release is not None:
                 self.analyser.release = _clamp(release, 0.05, 1.0)
         self.spectrum = True
-
-    def _detect_beat(self, bass_level, clarity=1.0):
-        """Onset detection on the low end, in the time domain.
-
-        The driver is the linear, unclamped low-band level: the dB-mapped
-        spectrum saturates on any loud mix, so its chunk-to-chunk "flux"
-        is mostly jitter and the detector ends up firing at its maximum
-        rate no matter what is playing. A flat spectrum (noise, a fan, a
-        microphone) is refused, because its fluctuations are not beats.
-
-        A hit also has to stand out from the last 100 ms, so a held note -
-        whose chunk RMS ripples as the phase of the note drifts through
-        each 20 ms window - cannot be counted as a drum roll. How far it
-        has to stand out follows ``beat_sensitivity``: the knob is a
-        threshold multiplier, so 1.05 lets the smallest rise through and
-        3.0 keeps the original, strict gate.
-        """
-        previous = self._bass_previous
-        self._bass_previous = bass_level
-        flux = bass_level - previous
-        if flux < 0.0:
-            flux = 0.0
-        self._bass_slow = self._bass_slow * 0.98 + bass_level * 0.02
-        self._flux = self._flux * BEAT_DECAY + flux * (1.0 - BEAT_DECAY)
-        self._bass_history.append(bass_level)
-        recent = sum(self._bass_history) / len(self._bass_history)
-
-        if not self.beat_flash or clarity <= 0.2:
-            return 0.0
-        if bass_level < BEAT_MIN_LEVEL:
-            return 0.0
-        span = BEAT_MAX_SENSITIVITY - BEAT_MIN_SENSITIVITY
-        rise = BEAT_MIN_RISE_RATIO + (
-            BEAT_RISE_RATIO - BEAT_MIN_RISE_RATIO) * (
-                self.beat_sensitivity - BEAT_MIN_SENSITIVITY) / span
-        if bass_level <= recent * rise:
-            return 0.0
-        threshold = max(self._flux * self.beat_sensitivity,
-                        BEAT_RELATIVE_FLOOR * self._bass_slow,
-                        BEAT_MIN_FLUX * self._bass_agc
-                        * self.beat_sensitivity)
-        if flux <= threshold or flux <= 0.0:
-            return 0.0
-        now = self._clock()
-        if now - self._last_beat < BEAT_REFRACTORY:
-            return 0.0
-        self._last_beat = now
-        # Normalised so a soft hit is a dimmer flash than a hard one
-        # without ever saturating: 0.4 at the threshold, ~0.8 for a kick.
-        return _clamp(flux / (flux + 2.0 * self._flux), 0.0, 1.0)
 
 
 def _unpack_s16(data):

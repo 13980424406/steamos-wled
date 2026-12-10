@@ -30,6 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "bridge"))
 
+import onset  # noqa: E402
 import system_state  # noqa: E402
 from overlays import BLACK, OverlayConfig, OverlayManager  # noqa: E402
 
@@ -267,6 +268,7 @@ class Summary(object):
         self.beats = 0
         self.bass_max = 0.0
         self.bass_sum = 0.0
+        self.period = None
 
     def add(self, monitor):
         self.frames += 1
@@ -279,6 +281,9 @@ class Summary(object):
                 self.band_sum[index] += value
         if monitor.last_beat > 0:
             self.beats += 1
+        grid = monitor.onset.last_grid
+        if grid is not None:
+            self.period = grid.period
         self.bass_sum += monitor.bass
         self.bass_max = max(self.bass_max, monitor.bass)
 
@@ -298,6 +303,8 @@ class Summary(object):
             "loud bands spread %s" % ("flat" if len(active) > 10 else
                                       "peaky" if active else "silent"),
             "beats %.1f/s" % (self.beats / seconds if seconds else 0.0),
+            "tempo %s" % ("%.0f BPM" % (60.0 / self.period)
+                          if self.period else "not locked"),
             "bass gate mean %.2f max %.2f" % (
                 self.bass_sum / self.frames, self.bass_max),
         ]
@@ -307,7 +314,7 @@ class Summary(object):
         """Say out loud what the numbers mean, when they mean trouble."""
         notes = []
         rate = self.beats / seconds if seconds else 0.0
-        ceiling = 1.0 / max(system_state.BEAT_REFRACTORY, 0.01)
+        ceiling = 1.0 / max(onset.REFACTORY_SECONDS, 0.01)
         contrast = (max(bands) - sum(bands) / len(bands)) if bands else 0.0
         flat = len(active) > 13 and contrast < 0.2
         if self.level_max < 0.05:

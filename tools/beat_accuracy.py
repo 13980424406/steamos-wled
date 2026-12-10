@@ -20,6 +20,7 @@ floor and the noise rejection are all exercised.
 """
 
 import argparse
+import collections
 import math
 import random
 import sys
@@ -57,7 +58,7 @@ class Collector(object):
 
 def synth(seconds, kick_times, *, bass=None, pad=None, hats=None,
           noise=0.0, drone=None, drone_hz=50.0, pink=None, brown=None,
-          bass_offset=0.24, seed=1):
+          pinned=0.0, bass_offset=0.24, seed=1):
     """Build one mono track as a list of 20 ms chunks.
 
     Everything is additive and normalised only by clipping, so a "loud"
@@ -91,6 +92,22 @@ def synth(seconds, kick_times, *, bass=None, pad=None, hats=None,
             moment = index / RATE
             samples[index] += drone * math.sin(
                 2 * math.pi * drone_hz * moment)
+    if pinned:
+        # A master-bus compressor pins the low end: its level barely moves,
+        # so a "how far did the level rise" gate finds nothing at all. What
+        # does change is the spectrum, which is what an onset function is
+        # for. Each beat adds a thump one band below the bed.
+        for index in range(total):
+            samples[index] += pinned * math.sin(2 * math.pi * 60.0 * index / RATE)
+        for start in kick_times:
+            begin = int(max(0.0, start) * RATE)
+            for offset in range(int(0.09 * RATE)):
+                index = begin + offset
+                if index >= total:
+                    break
+                moment = offset / RATE
+                samples[index] += pinned * 0.45 * math.exp(
+                    -moment / 0.03) * math.sin(2 * math.pi * 46.0 * moment)
     if pad:
         for index in range(total):
             moment = index / RATE
@@ -280,12 +297,65 @@ def scenario(name, seconds, bpm=None, **kwargs):
     return synth(seconds, kicks, **kwargs), expected, not expected
 
 
-def run(chunks, noise_guard=1.0):
+class LegacyMonitor(system_state.AudioMonitor):
+    """The detector this project shipped before the onset rewrite.
+
+    It lives here, and only here, so a change under ``bridge/`` can be
+    compared against the numbers it replaced: the same audio, the same
+    scoring, run through both. It is the low-end energy gate: a hit has to
+    rise 25 % above the last 100 ms and clear a flux threshold.
+    """
+
+    RISE_RATIO = 1.25
+    RELATIVE_FLOOR = 0.02
+    MIN_FLUX = 0.002
+    REFRACTORY = 0.18
+    DECAY = 0.90
+    MEAN_CHUNKS = 5
+    MIN_LEVEL = 0.05
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._previous = 0.0
+        self._slow = 0.0
+        self._flux = 0.0
+        self._history = collections.deque(maxlen=self.MEAN_CHUNKS)
+        self._last = -self.REFRACTORY
+
+    def _beat_strength(self, analyser, bass_level, clarity):
+        flux = max(0.0, bass_level - self._previous)
+        self._previous = bass_level
+        self._slow = self._slow * 0.98 + bass_level * 0.02
+        self._flux = self._flux * self.DECAY + flux * (1.0 - self.DECAY)
+        self._history.append(bass_level)
+        recent = sum(self._history) / len(self._history)
+
+        if not self.beat_flash or clarity <= 0.2:
+            return 0.0
+        if bass_level < self.MIN_LEVEL:
+            return 0.0
+        if bass_level <= recent * self.RISE_RATIO:
+            return 0.0
+        threshold = max(self._flux * self.beat_sensitivity,
+                        self.RELATIVE_FLOOR * self._slow,
+                        self.MIN_FLUX * self._bass_agc
+                        * self.beat_sensitivity)
+        if flux <= threshold or flux <= 0.0:
+            return 0.0
+        now = self._clock()
+        if now - self._last < self.REFRACTORY:
+            return 0.0
+        self._last = now
+        return min(1.0, flux / (flux + 2.0 * self._flux))
+
+
+def run(chunks, noise_guard=1.0, legacy=False):
     collector = Collector()
     clock = [0.0]
-    monitor = system_state.AudioMonitor(collector, detect=lambda: None,
-                                        spectrum=True, noise_guard=noise_guard,
-                                        clock=lambda: clock[0])
+    monitor_class = LegacyMonitor if legacy else system_state.AudioMonitor
+    monitor = monitor_class(collector, detect=lambda: None,
+                            spectrum=True, noise_guard=noise_guard,
+                            clock=lambda: clock[0])
     detections = []
     for index, chunk in enumerate(chunks):
         clock[0] = index * system_state.AUDIO_CHUNK_SECONDS
@@ -372,6 +442,11 @@ SCENARIOS = (
     ("kick+noise 120", dict(bpm=120, noise=0.03)),
     ("kick over drone 128", dict(bpm=128, drone=0.35)),
     ("full mix 128", dict(bpm=128, bass=0.5, pad=0.1, hats=0.1, noise=0.02)),
+    # A compressed master: the low end is pinned, so its level barely moves.
+    # This is the case the previous level-ratio detector could not see.
+    ("compressed master 124", dict(bpm=124, pinned=0.55)),
+    ("compressed + hats", dict(bpm=128, pinned=0.5, hats=0.2)),
+    ("compressed + bass", dict(bpm=120, pinned=0.5, bass=0.3)),
     ("ambient (no drums)", dict(bpm=None, pad=0.12)),
     ("drone only", dict(bpm=None, drone=0.35)),
     # 50 Hz is exactly one cycle per 20 ms chunk, which hides the ripple in
