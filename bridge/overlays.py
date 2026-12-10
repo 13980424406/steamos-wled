@@ -220,7 +220,13 @@ def parse_color(value, default):
 
 
 def blend_frames(base, overlay, factor):
-    """Mix ``overlay`` over ``base`` with ``factor`` 0..1 (1 = overlay)."""
+    """Mix ``overlay`` over ``base`` with ``factor`` 0..1 (1 = overlay).
+
+    Per LED and per channel: ``out = base + (overlay - base) * factor``.
+    This is alpha compositing, not additive light mixing: at 0.5 both
+    layers halve, so the strip is dimmer than either alone. Adding the two
+    would be brighter, but it washes out to white wherever they overlap.
+    """
     factor = clamp(float(factor), 0.0, 1.0)
     result = []
     for index, pixel in enumerate(overlay):

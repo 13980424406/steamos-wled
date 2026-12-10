@@ -91,5 +91,38 @@ class TranslationTests(unittest.TestCase):
         )
 
 
+class ServiceStateTests(unittest.TestCase):
+    """`systemctl is-active` speaks English; the status line must not."""
+
+    def test_every_state_the_manager_names_has_a_translation(self):
+        from manager.steamos_wled_manager import (
+            SERVICE_STATES,
+            service_state_label,
+        )
+
+        for state in SERVICE_STATES:
+            with self.subTest(state=state):
+                for language in LANGUAGES:
+                    self.assertEqual(
+                        service_state_label(state, language),
+                        translate(language, "service_" + state))
+                # The Chinese UI must never show the raw systemd word.
+                self.assertNotEqual(service_state_label(state, "zh"), state)
+
+    def test_active_reads_as_chinese(self):
+        from manager.steamos_wled_manager import service_state_label
+
+        self.assertEqual(service_state_label("active", "zh"), "运行中")
+        self.assertEqual(service_state_label("inactive", "zh"), "已停止")
+        # systemctl may pad or capitalise its answer.
+        self.assertEqual(service_state_label(" Active\n", "zh"), "运行中")
+
+    def test_an_unknown_state_is_shown_verbatim(self):
+        from manager.steamos_wled_manager import service_state_label
+
+        self.assertEqual(service_state_label("auto-restart", "zh"),
+                         "auto-restart")
+
+
 if __name__ == "__main__":
     unittest.main()

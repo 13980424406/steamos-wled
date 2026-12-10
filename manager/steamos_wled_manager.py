@@ -2,6 +2,7 @@
 """Desktop-mode settings application for steamos-wled."""
 
 import configparser
+import colorsys
 import json
 import locale
 import os
@@ -11,7 +12,7 @@ import subprocess
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import colorchooser, messagebox, ttk
+from tkinter import messagebox, ttk
 
 try:
     import pwd
@@ -110,6 +111,10 @@ DEFAULTS = {
 }
 OUTPUT_MODE_CODES = ("wled", "usb", "both")
 OVERLAY_MODE_CODES = ("preempt", "blend", "idle_only", "off")
+# The unit states ``systemctl is-active`` can report and that are worth
+# naming; ``status_unknown`` covers an empty answer.
+SERVICE_STATES = ("active", "inactive", "failed", "activating",
+                  "deactivating", "reloading")
 AUDIO_MODE_CODES = ("gradient", "solid", "pulse", "spectrum", "bass")
 AUDIO_PALETTE_CODES = ("spectrum", "hue", "ratio")
 SPECTRUM_AGC_CODES = ("off", "normal", "vivid", "lazy")
@@ -133,6 +138,15 @@ BEAT_MODE_EXCEPTIONS = ("bass",)
 BASS_ONLY_KEYS = ("audio_bass_threshold", "audio_bass_adapt",
                   "audio_bass_release")
 SOLID_COLOUR_MODES = ("solid", "pulse", "bass")
+
+
+def clamp_channel(value):
+    """One colour channel as the 0–255 integer the bridge expects."""
+    try:
+        number = int(round(float(value)))
+    except (TypeError, ValueError):
+        return 0
+    return min(255, max(0, number))
 
 
 def parse_rgb(text):
@@ -224,6 +238,19 @@ EXTRA_SETTINGS = (
     "audio_color_low", "audio_color_high", "audio_solid_color",
     "temp_hysteresis", "temp_release",
 )
+
+
+def service_state_label(state, language="zh"):
+    """Translate a ``systemctl is-active`` word, or pass an unknown one on.
+
+    Anything not in the table (a newer systemd, or an odd unit state) is
+    shown verbatim rather than hidden: a raw word still tells the user
+    more than a blank.
+    """
+    text = str(state).strip().lower()
+    if text in SERVICE_STATES:
+        return translate(language, "service_" + text)
+    return str(state).strip()
 
 
 def _as_bool(value, default=False):
@@ -329,6 +356,187 @@ class PreviewStrip(tk.Canvas):
             self._items.append(self.create_rectangle(
                 left, 2, left + span, self._height - 2,
                 fill="#000000", width=0))
+
+
+class ColourDialog(tk.Toplevel):
+    """A colour picker that speaks the UI language.
+
+    ``tkinter.colorchooser`` opens Tk's own dialog, whose buttons, slider
+    labels and colour names are English: its message catalogs are a
+    separate package that a SteamOS image does not always ship. Owning the
+    three sliders also gives a bigger target than Tk's thumbnail wheel,
+    which matters when picking a strip colour.
+
+    RGB and HSV are kept in sync from one source of truth (``_rgb``): move
+    a slider and the entries follow; type a channel and the sliders do.
+    """
+
+    PRESETS = (
+        (255, 0, 0), (255, 128, 0), (255, 255, 0), (0, 255, 0),
+        (0, 255, 128), (0, 255, 255), (0, 128, 255), (0, 0, 255),
+        (128, 0, 255), (255, 0, 255), (255, 0, 128), (255, 255, 255),
+    )
+
+    def __init__(self, parent, title, colour, language="zh"):
+        super().__init__(parent)
+        self.language = language
+        self.result = None
+        self._rgb = [clamp_channel(channel) for channel in colour]
+        self._syncing = False
+        self.title(title)
+        self.transient(parent)
+        self.resizable(False, False)
+        self.configure(padx=12, pady=10)
+        self.columnconfigure(1, weight=1)
+
+        preview_row = ttk.Frame(self)
+        preview_row.grid(row=0, column=0, columnspan=4, sticky="w",
+                         pady=(0, 8))
+        self._add_text(preview_row, "color_preview").grid(
+            row=0, column=0, sticky="w", padx=(0, 8))
+        self.preview = tk.Canvas(preview_row, width=54, height=24,
+                                 highlightthickness=1,
+                                 highlightbackground="#9a9a9a")
+        self.preview.grid(row=0, column=1, sticky="w")
+        self.hex_label = ttk.Label(preview_row, text="")
+        self.hex_label.grid(row=0, column=2, sticky="w", padx=(8, 0))
+
+        self.channel_vars = [tk.IntVar(value=value) for value in self._rgb]
+        self.channel_spins = []
+        for index, key in enumerate(("color_red", "color_green",
+                                     "color_blue")):
+            self._add_text(self, key).grid(row=1 + index, column=0,
+                                           sticky="w", pady=2)
+            spin = tk.Spinbox(
+                self, from_=0, to=255, width=5,
+                textvariable=self.channel_vars[index],
+                command=self._channels_changed)
+            spin.grid(row=1 + index, column=1, sticky="w", pady=2)
+            spin.bind("<KeyRelease>", lambda _event: self._channels_changed())
+            self.channel_spins.append(spin)
+
+        self.hsv_scales = []
+        for index, (key, top) in enumerate((
+                ("color_hue", 359), ("color_saturation", 100),
+                ("color_value", 100))):
+            self._add_text(self, key).grid(row=1 + index, column=2,
+                                           sticky="e", padx=(18, 6), pady=2)
+            scale = ttk.Scale(self, from_=0, to=top, length=150,
+                              command=self._scale_moved)
+            scale.grid(row=1 + index, column=3, sticky="ew", pady=2)
+            self.hsv_scales.append(scale)
+
+        preset_row = ttk.Frame(self)
+        preset_row.grid(row=4, column=0, columnspan=4, sticky="w",
+                        pady=(10, 0))
+        self._add_text(preset_row, "color_presets").grid(
+            row=0, column=0, columnspan=6, sticky="w", pady=(0, 4))
+        self.preset_buttons = []
+        for index, preset in enumerate(self.PRESETS):
+            button = tk.Canvas(preset_row, width=22, height=18,
+                               highlightthickness=1,
+                               highlightbackground="#9a9a9a",
+                               background="#%02x%02x%02x" % preset)
+            button.grid(row=1 + index // 6, column=index % 6, padx=2, pady=2)
+            button.bind("<Button-1>",
+                        lambda _event, c=preset: self.set_rgb(c))
+            self.preset_buttons.append(button)
+
+        buttons = ttk.Frame(self)
+        buttons.grid(row=5, column=0, columnspan=4, sticky="e", pady=(12, 0))
+        self.cancel_button = ttk.Button(buttons, command=self._cancel)
+        self._add_text(self.cancel_button, "color_cancel")
+        self.cancel_button.grid(row=0, column=0, padx=(0, 6))
+        self.ok_button = ttk.Button(buttons, command=self._ok)
+        self._add_text(self.ok_button, "color_ok")
+        self.ok_button.grid(row=0, column=1)
+        self.bind("<Return>", lambda _event: self._ok())
+        self.bind("<Escape>", lambda _event: self._cancel())
+        self._sync_from_rgb()
+        self._centre_on(parent)
+
+    def _centre_on(self, parent):
+        """Open over the manager instead of at the screen's top-left."""
+        try:
+            self.update_idletasks()
+            left = (parent.winfo_rootx()
+                    + (parent.winfo_width() - self.winfo_reqwidth()) // 2)
+            top = (parent.winfo_rooty()
+                   + (parent.winfo_height() - self.winfo_reqheight()) // 3)
+        except tk.TclError:
+            return
+        self.geometry("+%d+%d" % (max(left, 0), max(top, 0)))
+
+    def _add_text(self, parent, key):
+        """A label or button whose text is the translated message."""
+        return ttk.Label(parent, text=translate(self.language, key))
+
+    def set_rgb(self, colour):
+        self._rgb = [clamp_channel(channel) for channel in colour]
+        self._sync_from_rgb()
+
+    def _sync_from_rgb(self):
+        """Push ``_rgb`` into the entries, the sliders and the preview."""
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            for index, value in enumerate(self._rgb):
+                self.channel_vars[index].set(value)
+            hue, saturation, value = colorsys.rgb_to_hsv(
+                *[channel / 255.0 for channel in self._rgb])
+            for scale, scaled in zip(
+                    self.hsv_scales,
+                    (hue * 359, saturation * 100, value * 100)):
+                scale.set(scaled)
+            self._draw_preview()
+        finally:
+            self._syncing = False
+
+    def _channels_changed(self, _event=None):
+        try:
+            colour = [var.get() for var in self.channel_vars]
+        except tk.TclError:      # a half-typed or empty entry
+            return
+        self._rgb = [clamp_channel(channel) for channel in colour]
+        self._sync_from_rgb()
+
+    def _scale_moved(self, _value=None):
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            hue = float(self.hsv_scales[0].get()) / 359.0
+            saturation = float(self.hsv_scales[1].get()) / 100.0
+            value = float(self.hsv_scales[2].get()) / 100.0
+            self._rgb = [
+                clamp_channel(int(round(channel * 255)))
+                for channel in colorsys.hsv_to_rgb(hue, saturation, value)]
+            for index, channel in enumerate(self._rgb):
+                self.channel_vars[index].set(channel)
+            self._draw_preview()
+        finally:
+            self._syncing = False
+
+    def _draw_preview(self):
+        fill = "#%02x%02x%02x" % tuple(self._rgb)
+        self.preview.delete("all")
+        self.preview.create_rectangle(0, 0, 54, 24, outline="", fill=fill)
+        self.hex_label.configure(text=fill.upper())
+
+    def _ok(self):
+        self.result = tuple(self._rgb)
+        self.destroy()
+
+    def _cancel(self):
+        self.result = None
+        self.destroy()
+
+    def show(self):
+        """Block until the user answers; returns ``(r, g, b)`` or None."""
+        self.grab_set()
+        self.wait_window()
+        return self.result
 
 
 def _decode_config_bytes(raw):
@@ -651,7 +859,14 @@ class Manager(tk.Tk):
         self.overlay_mode_combo.bind(
             "<<ComboboxSelected>>", self._overlay_mode_changed)
         row += 1
-        self._entry(parent, row, "overlay_blend", self.overlay_blend)
+        # Spans both value columns so it ends where the policy combo above
+        # does: the factor is the policy's parameter, not a stray box.
+        self._add_text_widget("overlay_blend", ttk.Label(parent)).grid(
+            row=row, column=0, sticky="w", pady=4)
+        self.overlay_blend_entry = ttk.Entry(
+            parent, textvariable=self.overlay_blend, width=12)
+        self.overlay_blend_entry.grid(row=row, column=1, columnspan=2,
+                                      sticky="ew", pady=4)
         row += 1
         self._check(parent, row, "notify_overlay", self.notify_enabled)
         self._duration_entry(parent, row, "notify_duration",
@@ -723,6 +938,10 @@ class Manager(tk.Tk):
         self._build_advanced_page(self.advanced_page)
 
         self.live_status = tk.StringVar(value="")
+        # The message is kept as a key plus values so a language switch can
+        # re-render it; the StringVar only holds the current rendering.
+        self._live_key = None
+        self._live_values = {}
         ttk.Label(parent, textvariable=self.live_status, wraplength=560,
                   justify="left").grid(row=row + 2, column=0, columnspan=2,
                                        sticky="w", pady=(6, 0))
@@ -1025,14 +1244,15 @@ class Manager(tk.Tk):
     def _pick_colour(self, key):
         variable = self.colour_vars[key]
         current = parse_rgb(variable.get()) or (0, 0, 0)
-        result = colorchooser.askcolor(
-            color="#%02x%02x%02x" % current,
-            title=translate(self.language, "color_pick_title",
-                            label=translate(self.language, key)),
-            parent=self)
-        if not result or result[0] is None:
+        dialog = ColourDialog(
+            self,
+            translate(self.language, "color_pick_title",
+                      label=translate(self.language, key)),
+            current, self.language)
+        chosen = dialog.show()
+        if chosen is None:
             return
-        variable.set("%d,%d,%d" % tuple(int(round(c)) for c in result[0]))
+        variable.set("%d,%d,%d" % chosen)
 
     def _duration_entry(self, parent, row, label, variable):
         self._add_text_widget(label, ttk.Label(parent)).grid(
@@ -1091,6 +1311,22 @@ class Manager(tk.Tk):
             self.overlay_mode,
             ("preempt", "blend", "idle_only", "off"),
             "policy_", self._overlay_mode_value)
+        self._apply_overlay_control_states()
+
+    def _apply_overlay_control_states(self):
+        """Grey out the blend factor unless the policy actually blends.
+
+        ``OverlayConfig._apply_policy`` only reads ``blend`` in blend mode:
+        the other three replace Steam outright, so the number would be
+        tuned in vain. The value stays visible so it is not lost when the
+        policy is switched back.
+        """
+        enabled = self._overlay_mode_value == "blend"
+        self.overlay_blend_entry.configure(
+            state="normal" if enabled else "disabled")
+        label = self._text_widgets.get("overlay_blend")
+        if isinstance(label, ttk.Label):
+            label.configure(style="TLabel" if enabled else "Muted.TLabel")
 
     def _audio_control_widgets(self):
         return {
@@ -1302,17 +1538,34 @@ class Manager(tk.Tk):
             reply = self._send_socket(
                 audio_preview_command(settings), expect_reply=True)
         except (OSError, ValueError, AttributeError) as exc:
-            self.live_status.set(translate(
-                self.language, "live_preview_offline", detail=exc))
+            self._set_live_status("live_preview_offline", detail=exc)
             return
         if reply is not None and not reply.get("ok", True):
             # The bridge checks every value again; saying "sent" for a
             # value it refused would leave the form and the strip disagreeing.
-            self.live_status.set(translate(
-                self.language, "live_preview_rejected",
-                detail=reply.get("error", "")))
+            self._set_live_status("live_preview_rejected",
+                                  detail=reply.get("error", ""))
             return
-        self.live_status.set(translate(self.language, "live_preview_sent"))
+        self._set_live_status("live_preview_sent")
+
+    def _set_live_status(self, key, **values):
+        """Show a live-preview message, remembering how to re-translate it.
+
+        The label is a plain StringVar, so storing the formatted text would
+        freeze the message in the language it was produced in: switching to
+        English afterwards would leave the last Chinese note on screen.
+        """
+        self._live_key = key
+        self._live_values = values
+        self._render_live_status()
+
+    def _render_live_status(self):
+        key = getattr(self, "_live_key", None)
+        if key is None:
+            self.live_status.set("")
+            return
+        self.live_status.set(
+            translate(self.language, key, **self._live_values))
 
     def _send_socket(self, text, expect_reply=False):
         client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -1343,7 +1596,7 @@ class Manager(tk.Tk):
             self._send_socket(event)
         except OSError as exc:
             messagebox.showwarning(
-                translate(self.language, "detect_title"),
+                translate(self.language, "operation_failed_title"),
                 translate(self.language, "test_failed", detail=exc),
                 parent=self,
             )
@@ -1406,6 +1659,14 @@ class Manager(tk.Tk):
         )
         self.audio_agc.set(
             translate(self.language, f"agc_{self._audio_agc_value}"))
+        # Not every state has a label of its own: the greying uses widget
+        # state and styles, which survive a language switch, so refresh it
+        # here to stay correct even before the config has been read.
+        self._apply_overlay_control_states()
+        # Both of these are formatted strings on a StringVar, not widgets
+        # with text of their own, so the loop above cannot reach them.
+        self._apply_audio_control_states()
+        self._render_live_status()
         self._render_status()
 
     def _output_mode_label(self, code):
@@ -1553,6 +1814,7 @@ class Manager(tk.Tk):
         if self.has_autostart:
             self.autostart.set(_autostart_enabled())
         self._apply_audio_control_states()
+        self._apply_overlay_control_states()
         self._ready = True
 
     def _refresh_status(self):
@@ -1571,7 +1833,8 @@ class Manager(tk.Tk):
             return
         state = result.stdout.strip() or translate(self.language, "status_unknown")
         self._status_key = "status"
-        self._status_values = {"state": state}
+        self._status_values = {"state": service_state_label(
+            state, self.language)}
         self._render_status()
 
     def _settings(self):

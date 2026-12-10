@@ -101,6 +101,108 @@ class PreviewStripTests(unittest.TestCase):
         self.assertEqual(strip.itemcget(strip._items[0], "fill"), "#000000")
 
 
+class ColourDialogTests(unittest.TestCase):
+    """tkinter's own colour chooser is English; ours must not be."""
+
+    def setUp(self):
+        import tkinter as tk
+        from manager.steamos_wled_manager import ColourDialog
+
+        try:
+            self.root = tk.Tk()
+        except Exception as exc:            # no display in CI
+            self.skipTest("tkinter unavailable: %s" % exc)
+        self.addCleanup(self._destroy)
+        self.root.withdraw()
+        self.Dialog = ColourDialog
+
+    def _destroy(self):
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _dialog(self, language="zh", colour=(10, 200, 30)):
+        from manager.i18n import translate
+
+        dialog = self.Dialog(
+            self.root,
+            translate(language, "color_pick_title",
+                      label=translate(language, "audio_color_low")),
+            colour, language)
+        self.addCleanup(self._close, dialog)
+        return dialog
+
+    def _close(self, dialog):
+        try:
+            dialog.destroy()
+        except Exception:
+            pass
+
+    def _texts(self, widget):
+        found = []
+        for child in widget.winfo_children():
+            try:
+                if "text" in child.keys() and child.cget("text"):
+                    found.append(child.cget("text"))
+            except Exception:
+                pass
+            found.extend(self._texts(child))
+        return found
+
+    def test_every_label_is_in_the_selected_language(self):
+        from manager.i18n import translate
+
+        for language in ("zh", "en"):
+            with self.subTest(language=language):
+                texts = self._texts(self._dialog(language))
+                for key in ("color_preview", "color_red", "color_green",
+                            "color_blue", "color_hue", "color_saturation",
+                            "color_value", "color_presets", "color_ok",
+                            "color_cancel"):
+                    self.assertIn(translate(language, key), texts)
+
+    def test_the_dialog_opens_on_the_current_colour(self):
+        dialog = self._dialog(colour=(10, 200, 30))
+        self.assertEqual([var.get() for var in dialog.channel_vars],
+                         [10, 200, 30])
+        self.assertEqual(dialog.hex_label.cget("text"), "#0AC81E")
+
+    def test_the_hue_slider_reaches_the_rgb_channels(self):
+        dialog = self._dialog(colour=(10, 200, 30))
+        for scale, value in zip(dialog.hsv_scales, (0, 100, 100)):
+            scale.set(value)
+        dialog._scale_moved()
+        self.assertEqual(dialog._rgb, [255, 0, 0])
+        self.assertEqual([var.get() for var in dialog.channel_vars],
+                         [255, 0, 0])
+
+    def test_a_new_colour_moves_the_sliders(self):
+        dialog = self._dialog()
+        dialog.set_rgb((0, 0, 255))
+        hue = float(dialog.hsv_scales[0].get())
+        self.assertAlmostEqual(hue, 240, delta=2)
+        self.assertAlmostEqual(float(dialog.hsv_scales[1].get()), 100)
+
+    def test_ok_returns_the_colour_and_cancel_returns_nothing(self):
+        dialog = self._dialog()
+        dialog.set_rgb((1, 2, 3))
+        dialog._ok()
+        self.assertEqual(dialog.result, (1, 2, 3))
+
+        cancelled = self._dialog()
+        cancelled._cancel()
+        self.assertIsNone(cancelled.result)
+
+    def test_out_of_range_channels_are_clamped(self):
+        from manager.steamos_wled_manager import clamp_channel
+
+        self.assertEqual(clamp_channel(-4), 0)
+        self.assertEqual(clamp_channel(300), 255)
+        self.assertEqual(clamp_channel("128"), 128)
+        self.assertEqual(clamp_channel("nonsense"), 0)
+
+
 class PreviewPollTests(unittest.TestCase):
     """The poll loop must turn a bridge reply into pixels, and stay quiet
     when the service is not running."""
@@ -329,6 +431,87 @@ class PreviewPollTests(unittest.TestCase):
         self.assertEqual(self._state(window.hide_effect_check), "normal")
         self.assertEqual(self._state(window.hide_download_check), "normal")
 
+    def test_the_blend_factor_only_applies_to_the_blend_policy(self):
+        from manager.i18n import translate
+
+        window = self.window
+        window.notebook.select(window.events_tab)
+        window.update()
+        # A fresh window is on "preempt", so the factor starts greyed.
+        self.assertEqual(self._state(window.overlay_blend_entry), "disabled")
+        for code in ("preempt", "idle_only", "off"):
+            window.overlay_mode.set(translate(window.language, "policy_" + code))
+            window._overlay_mode_changed()
+            self.assertEqual(self._state(window.overlay_blend_entry),
+                             "disabled")
+        window.overlay_mode.set(translate(window.language, "policy_blend"))
+        window._overlay_mode_changed()
+        self.assertEqual(self._state(window.overlay_blend_entry), "normal")
+        # The value stays readable so switching back does not lose it.
+        self.assertEqual(str(window.overlay_blend_entry.cget("textvariable")),
+                         str(window.overlay_blend))
+
+    def test_the_blend_factor_ends_where_the_policy_combo_does(self):
+        from manager.i18n import translate
+
+        window = self.window
+        window.notebook.select(window.events_tab)
+        window.overlay_mode.set(translate(window.language, "policy_blend"))
+        window._overlay_mode_changed()
+        window.update()
+        combo = window.overlay_mode_combo
+        entry = window.overlay_blend_entry
+        # Same left edge (the policy combo starts after the label) and the
+        # same right edge, so the factor reads as the policy's parameter.
+        self.assertEqual(entry.winfo_rootx(), combo.winfo_rootx())
+        self.assertEqual(entry.winfo_rootx() + entry.winfo_width(),
+                         combo.winfo_rootx() + combo.winfo_width())
+        self.assertGreater(entry.winfo_width(), 300)
+
+    def test_the_live_status_is_re_translated_on_a_language_switch(self):
+        from manager.i18n import translate
+
+        window = self.window
+        window.language = "zh"
+        window._apply_language()
+        window._set_live_status("live_preview_sent")
+        self.assertEqual(window.live_status.get(),
+                         translate("zh", "live_preview_sent"))
+
+        window.language = "en"
+        window._apply_language()
+        self.assertEqual(window.live_status.get(),
+                         translate("en", "live_preview_sent"))
+        self.assertNotIn("实时", window.live_status.get())
+
+    def test_the_display_mode_hint_is_re_translated_too(self):
+        window = self.window
+        window.language = "zh"
+        window._apply_language()
+        self.assertIn("当前显示模式", window.advanced_mode_hint.get())
+        window.language = "en"
+        window._apply_language()
+        self.assertIn("Current display mode", window.advanced_mode_hint.get())
+
+    def test_a_window_first_built_in_english_is_fully_translated(self):
+        """Constructor-time strings must follow the saved preference too."""
+        from unittest import mock
+        from manager import steamos_wled_manager as manager_module
+        from manager.i18n import translate
+
+        with mock.patch.object(manager_module, "load_language_preference",
+                               return_value="en"):
+            window = manager_module.Manager()
+        self.addCleanup(window.destroy)
+        self.assertEqual(window.language, "en")
+        self.assertEqual(window.title(), translate("en", "title"))
+        self.assertEqual(window.color_low_button.cget("text"),
+                         translate("en", "pick_color"))
+        self.assertEqual(window.notebook.tab(window.audio_tab, "text"),
+                         translate("en", "tab_audio"))
+        self.assertIn(translate("en", "policy_blend"),
+                      window.overlay_mode_combo.cget("values"))
+
     def test_temperature_is_a_tab_of_its_own(self):
         window = self.window
         self.assertIs(window.temp_hysteresis_entry.master.master,
@@ -410,9 +593,11 @@ class PreviewPollTests(unittest.TestCase):
         from manager import steamos_wled_manager as manager_module
 
         window = self.window
-        with mock.patch.object(manager_module, "colorchooser") as chooser:
-            chooser.askcolor.return_value = ((12, 34, 56), "#0c2238")
+        with mock.patch.object(
+                manager_module.ColourDialog, "show",
+                return_value=(12, 34, 56)) as show:
             window._pick_colour("audio_color_low")
+        self.assertTrue(show.called)
         self.assertEqual(window.color_low.get(), "12,34,56")
         self.assertEqual(
             window._audio_live_payload()["audio_color_low"], "12,34,56")
@@ -423,8 +608,8 @@ class PreviewPollTests(unittest.TestCase):
 
         window = self.window
         window.color_solid.set("1,2,3")
-        with mock.patch.object(manager_module, "colorchooser") as chooser:
-            chooser.askcolor.return_value = (None, None)
+        with mock.patch.object(
+                manager_module.ColourDialog, "show", return_value=None):
             window._pick_colour("audio_solid_color")
         self.assertEqual(window.color_solid.get(), "1,2,3")
 
