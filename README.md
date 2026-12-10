@@ -299,10 +299,10 @@ purpose:
 | Kind | Layers | Lifetime | Takes over Steam |
 | --- | --- | --- | --- |
 | Event | boot, shutdown, suspend, resume, achievement, notification | 1–5 seconds | Yes, then restores the newest Steam frame |
-| State | temperature, audio VU | seconds to hours | Yes by default (`preempt`) |
+| State | temperature, audio | seconds to hours | Yes by default (`preempt`) |
 
 Temperature and audio are levels, not events: a warm CPU stays warm for
-a whole session, and any sound keeps the VU meter alive. Both therefore
+a whole session, and any sound keeps the audio layer alive. Both therefore
 use hysteresis (3 °C by default) plus a release hold (2 s for
 temperature, 0.8 s after silence for audio), so a value sitting on its
 threshold cannot make the strip flicker.
@@ -313,8 +313,12 @@ Priority, highest first:
 2. achievement
 3. notification
 4. boot animation and user-triggered layers
-5. temperature / audio
+5. temperature, then audio
 6. Steam
+
+Only one state layer draws at a time: temperature outranks audio, so a
+warm CPU replaces the audio bars and they return on their own once the
+temperature releases.
 
 An event always wins; when it ends, a state layer that is still active
 reappears on its own. The newest Steam frame is kept in memory the whole
@@ -345,6 +349,31 @@ That is the intended trade-off; lower the thresholds, limit
 `temp_indicator_leds` to a few pixels, or switch to `blend`/`idle_only`
 if you would rather keep Steam's effects visible. The desktop manager
 exposes the same four modes.
+
+`overlay_blend` is a per-LED, per-channel linear cross-fade:
+`out = steam + (overlay − steam) × factor`, so `0.5` dims both pictures
+instead of picking one. Only `blend` reads it, which is why the manager
+greys the entry out under the other three policies.
+
+### Keeping Steam's own picture hidden
+
+Steam's chosen effect and the download progress bar keep arriving under
+the audio layer and become visible again the moment it releases (after
+`audio_release`, or on a quiet machine). Two switches on the audio tab's
+master row decide whether that may happen:
+
+| Setting | Manager label | Silences |
+| --- | --- | --- |
+| `hide_steam_effect` | Hide Steam effects | The effect chosen in Steam's own settings (breath, rainbow, …) |
+| `hide_download_progress` | Hide download progress | The progress bar Steam paints during a download |
+
+Both default to `false`; with both on, the strip is dark whenever there
+is no audio. The two pictures are told apart by their traffic rather than
+by a setting: Steam announces a colour once and hands animated effects to
+a renderer, while the download bar is *repainted* continuously, so at
+least 3 frames within 100 ms count as a download. Neither switch does
+anything while the audio layer is off or the policy is `off` — nothing
+would cover the black stand-in, and the strip would stay dark for good.
 
 ### Triggering events
 
@@ -472,9 +501,10 @@ restarts — restart the service after updating
 (`sudo systemctl restart steamos-wled`); the probe prints the exact
 command it would run (`capture:` line) if you want to check. That slider
 scales everything the analysis hears. `bass` mode, beat detection and the
-noise check normalise their input, so they ignore it, but the VU and
-spectrum bars still follow absolute level on purpose — they are a
-loudness meter. If the capture is quiet, widen the window with
+noise check normalise their input, so they ignore it, but the level bars
+(gradient, solid, pulse) and the spectrum bars still follow absolute
+level on purpose — they are a loudness meter. If the capture is quiet,
+widen the window with
 `audio_level_floor` / `audio_level_ceiling` instead of guessing; the
 desktop manager shows the resulting input level in dBFS next to the live
 strip.
@@ -547,19 +577,19 @@ reactive usermod exposes:
 | `spectrum_agc` (`off`/`normal`/`vivid`/`lazy`) | Automatic gain control: each band is divided by its own slowly decaying peak, so quiet music still fills the strip |
 | `spectrum_attack`, `spectrum_release` | Per-band smoothing of the spectrum bars: how fast a band follows a rise and a fall (0.05–1, higher = snappier) |
 | `audio_palette` (`spectrum`/`hue`/`ratio`) | Colors: fixed gradient by pitch, one hue rotating with the bass (the liveliest), or one color mixed from bass/mid/treble energy |
-| `beat_flash`, `beat_sensitivity` | Short global brightness pulse on detected bass onsets (measured on the low end in the time domain); the knob decides both how small a rise counts and the flux threshold |
+| `beat_flash`, `beat_sensitivity` | Short global brightness pulse on detected bass onsets (measured on the low end in the time domain); the knob decides how small a rise still counts — a bigger number accepts smaller ones |
 | `audio_noise_guard` | Noise rejection for beats and the bass gate (1 = default, 0 = off) |
-| `audio_level_floor`, `audio_level_ceiling` | dBFS window of the VU meter (defaults −46…−6) |
+| `audio_level_floor`, `audio_level_ceiling` | dBFS window of the level bars (defaults −46…−6) |
 
 `audio_noise_guard`, `audio_level_floor`/`audio_level_ceiling`,
 `audio_threshold`, `spectrum_gain`/`spectrum_gamma` and the three bass
 knobs (`audio_bass_threshold`/`_adapt`/`_release`) live on the **Advanced** panel
 of the audio tab: they are tuned once while watching the dBFS readout, not
-while playing. The knobs there still follow the VU mode — the bass
+while playing. The knobs there still follow the display mode — the bass
 ones grey out unless `bass` is selected, and so on — and each one can be
 auditioned live like the rest of the audio tab.
 
-**What the beat flash actually does.** The VU picture rests at **78 %
+**What the beat flash actually does.** The level picture rests at **78 %
 brightness** (`BEAT_BASELINE`) and every detected low-end hit pushes it back
 to 100 % plus a 20 % push towards white (`BEAT_WHITE`), decaying as
 `exp(-t/0.18 s)` — about 0.2 s of visible lift. It rests low rather than
@@ -573,10 +603,12 @@ and the subwoofer mode never adds this layer (its gate is the pulse).
 Detection only counts a **rise in the low end**: above the last 100 ms mean
 by a margin, above an adaptive flux threshold, on a low end that is actually
 audible (`BEAT_MIN_LEVEL`), and at least 180 ms after the previous hit.
-`beat_sensitivity` is a threshold multiplier: the lower it is, the more
-counts (`1.05` accepts a 7 % step, `3.0` only real kicks). Heavily compressed
-mixes whose low end sits pinned at full scale may not trigger anything at the
-default `1.35` — which is exactly what the knob is for; try `1.05`–`1.2`.
+`beat_sensitivity` is a threshold multiplier whose direction is
+**proportional**: the *higher* it is, the more counts. The strict end
+(`1.05`) needs a rise of about 2 dB, the default `1.35` about 1.8 dB, and
+`3.0` already counts a 7 % step. Mixes that sit pinned at full scale, or
+kicks buried in a dense low end, can miss hits at the default — raise it to
+`1.6`–`2.0`; if every hi-hat flashes, lower it towards `1.1`.
 
 ### Checking the detector itself
 
@@ -660,7 +692,7 @@ settings are wrong for the music. Three things matter:
    [Desktop configuration manager](#desktop-configuration-manager)), which
    is enough when you only need to see the colours.
 
-2. **Use `spectrum` for rhythm.** A VU bar only changes *length*, which
+2. **Use `spectrum` for rhythm.** A level bar only changes *length*, which
    reads as brightness. `audio_mode = spectrum` gives one bar per band, so
    a kick lights the left end while hi-hats light the right end.
 
@@ -671,9 +703,9 @@ settings are wrong for the music. Three things matter:
    | Bar always near full, tiny movement | raise `audio_level_floor` to −30 (or lower `audio_level_ceiling`) |
    | Bars twitch instead of pulsing | lower `spectrum_attack` (0.5), raise `spectrum_release` (0.4) |
    | Quiet passages look dead | `spectrum_agc = vivid`; for the opposite, `off` |
-   | Flash misses the kick | lower `beat_sensitivity` (1.2, down to 1.05); compressed masters need this, keep `beat_flash = true` |
-   | Flash on every hi-hat | raise `beat_sensitivity` (1.6–2.0) |
-   | Flash invisible at the strip ends | fixed: the VU layer rests at 78 % and a beat lifts it to 100 % with a hint of white; toggle `beat_flash` to compare |
+   | Flash misses the kick | raise `beat_sensitivity` (1.6–2.0); compressed masters and dense low ends need this, keep `beat_flash = true` |
+   | Flash on every hi-hat | lower `beat_sensitivity` (1.1–1.2) |
+   | Flash invisible at the strip ends | fixed: the audio layer rests at 78 % and a beat lifts it to 100 % with a hint of white; toggle `beat_flash` to compare |
    | Bottom LEDs never move | raise `spectrum_gain` (1.2–1.5) |
    | Bass mode holds too long | lower `audio_bass_adapt` (3–4 s) |
    | Bass mode glow too long | lower `audio_bass_release` (0.1–0.15 s) |
@@ -700,7 +732,7 @@ newest frame, or blanks itself if Steam never published one.
 Both layers are disabled by default: they hide Steam's own effects while
 active. All settings live in `/etc/steamos-wled.conf` and are also
 editable from the desktop manager, whose *Temperature · Audio* tab
-exposes the VU mode, spectrum palette, auto gain and beat knobs below.
+exposes the display mode, spectrum palette, auto gain and beat knobs below.
 
 ## One-click installation
 
@@ -834,27 +866,33 @@ Open **SteamOS WLED Settings** from the desktop application menu, or run
   the same saved-host → mDNS → local-scan discovery as the installer),
   physical LED count, and USB device/baud/protocol.
 - **Event effects** — overlay policy (`preempt`, `blend`, `idle_only`,
-  `off`), notification and achievement durations, and the four
+  `off`), the blend factor (editable only under `blend`), notification and
+  achievement durations, and the four
   boot/shutdown/suspend/resume animations, plus buttons that preview a
   notification or an achievement on the strip.
 - **Temperature** — the indicator switch, the warm/hot thresholds, how many
   LEDs it uses, plus the hysteresis and release delay that normally only
   live in the configuration file. The indication owns the strip while it
   is active, and hands it back after the delay once the CPU cools down.
-- **Audio** — the **master switch** (`Audio VU meter`) and the **master
-  branch** (`VU mode`) sit at the top, and everything sound-related is their
-  child, split into two panels. *Regular* lays two controls per row: VU
-  direction / hold after silence, palette / auto gain, the two band-smoothing
-  and two peak numbers, beat flash / sensitivity, and a last row with the
-  **three colours** (low, high, main — click the swatch or **Pick…** to open
-  the palette, applied live). *Advanced* holds the knobs that rarely change:
-  audio overlay trigger level, the dBFS window, noise guard, spectrum
-  gain/gamma and the three bass-gate settings. The advanced panel names the
-  current VU mode, and both panels grey out what that mode does not read.
+- **Audio** — the **master switch** (`Audio lighting`) and the **master
+  branch** (`Display mode`) sit at the top, and everything sound-related is
+  their child, split into two panels. *Regular* lays two controls per row:
+  flow direction / hold after silence, palette / auto gain, the two
+  band-smoothing and two peak numbers, beat flash / sensitivity, and a last
+  row with the **three colours** (low, high, main). The master row also
+  holds the two switches that **hide Steam's effect** and **hide the
+  download progress bar**. Colours open a dialog drawn by the manager
+  itself — RGB spin boxes, HSV sliders, a preview and twelve presets, all
+  in the window's language — and the pick applies live; so does every other
+  edit once it settles. *Advanced* holds the knobs that rarely change:
+  audio overlay trigger level, the level (dBFS) window, noise guard,
+  spectrum gain/gamma and the three bass-gate settings. The advanced panel
+  names the current display mode, and both panels grey out what that mode
+  does not read.
 
 | Output | Event effects | Temperature | Audio - regular | Audio - advanced |
 | --- | --- | --- | --- | --- |
-| ![Output tab: WLED host, port, LED count and USB settings](docs/images/manager-output-en.png) | ![Event effects tab: overlay policy, durations and test buttons](docs/images/manager-events-en.png) | ![Temperature tab: indicator switch, warm/hot thresholds, LED count, hysteresis and release delay](docs/images/manager-temperature-en.png) | ![Audio tab, regular panel: the master switch and VU mode on top, then two columns of direction, hold, palette, gain, smoothing, peak, beats and the three colours](docs/images/manager-audio-normal-en.png) | ![Audio tab, advanced panel: trigger level, dBFS window, noise guard and bass knobs, greyed for the current VU mode](docs/images/manager-audio-advanced-en.png) |
+| ![Output tab: WLED host, port, LED count and USB settings](docs/images/manager-output-en.png) | ![Event effects tab: overlay policy, blend factor greyed out, durations and test buttons](docs/images/manager-events-en.png) | ![Temperature tab: indicator switch, warm/hot thresholds, LED count, hysteresis and release delay](docs/images/manager-temperature-en.png) | ![Audio tab, regular panel: master switch with the two hide switches and the display-mode combo on top, then two columns of flow direction, hold, palette, gain, smoothing, peak, beats and the three colours](docs/images/manager-audio-normal-en.png) | ![Audio tab, advanced panel: trigger level, dBFS window, noise guard and bass knobs, greyed for the current display mode](docs/images/manager-audio-advanced-en.png) |
 
 Audio controls apply to the running service **as soon as they change**,
 without saving: the manager debounces edits for 250 ms and sends a
@@ -862,8 +900,8 @@ without saving: the manager debounces edits for 250 ms and sends a
 sensitivity can be auditioned against live music. Nothing is written to
 `/etc/steamos-wled.conf` until **Save and Apply**, and if the service is
 not running the tab says so instead of silently doing nothing. Controls
-that the selected VU mode does not read are greyed out, so a value cannot
-be tuned in vain:
+that the selected display mode does not read are greyed out, so a value
+cannot be tuned in vain:
 
 At the bottom of the window a **live strip** mirrors the LEDs. The manager
 polls the bridge fourteen times a second (`preview` on the event socket)
@@ -874,7 +912,7 @@ polling; a stopped service simply leaves the widget dark. Next to it the
 window shows the analysed **input level in dBFS** — the fastest way to see
 a capture stream that the system mixer has faded down.
 
-| VU mode | Direction | Palette / auto gain / band smoothing | Peak hold / fall | Beat flash | Low/high colour | Main colour |
+| Display mode | Flow direction | Palette / auto gain / band smoothing | Peak hold / fall | Beat flash | Low/high colour | Main colour |
 | --- | --- | --- | --- | --- | --- | --- |
 | Gradient | yes | no | yes | yes | yes | no |
 | Solid | yes | no | yes | yes | no | yes |
@@ -902,7 +940,11 @@ also displays the current service state.
 
 The manager selects Chinese or English from the desktop language by
 default; the language selector changes and saves the preference for the
-current desktop user. On non-SteamOS systems with the compatibility
+current desktop user. The window has one fixed size (724 × 664 px) for
+both languages — switching cannot resize it or reflow the form under the
+pointer, and the combo boxes are measured against the widest label of
+either language — so nothing jumps when you toggle the language. On
+non-SteamOS systems with the compatibility
 launcher installed, it also lets you enable or disable Steam's desktop
 login autostart. SteamOS does not use this launcher or autostart option.
 When enabled, autostart opens the regular Steam window rather than

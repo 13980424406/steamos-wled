@@ -919,7 +919,7 @@ class Manager(tk.Tk):
     def _build_audio_tab(self, parent):
         """The audio tab: two masters, then the regular/advanced panels.
 
-        "Audio VU meter" is the master switch and "VU mode" the master
+        "Audio lighting" is the master switch and "Display mode" the master
         branch, so both sit above the panels: everything sound-related is
         their child, and the panels only split it by how often you touch
         it. Temperature and the event effects are separate tabs.
