@@ -1,0 +1,5 @@
+# Windows-only runtime dependencies for optional features.
+# WLED output and the event channel need none of these.
+pyserial>=3.5,<4
+soundcard>=0.4.3,<0.5
+numpy>=1.26,<3
