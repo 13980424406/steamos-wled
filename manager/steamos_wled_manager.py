@@ -119,9 +119,8 @@ SERVICE_STATES = ("active", "inactive", "failed", "activating",
 # Drop-down arrow plus the field's internal padding, in pixels: a combo
 # sized for its longest option has to leave room for them.
 COMBO_CHROME_PX = 28
-# The manager opens at one fixed size in both languages. Width is the
-# tight one: every label and combo has to fit inside it, which is why the
-# longest strings are kept short.
+# The manager starts at a size that fits both languages; users can enlarge
+# it when their display scaling or screen layout needs more room.
 WINDOW_WIDTH = 724
 WINDOW_HEIGHT = 664
 AUDIO_MODE_CODES = ("gradient", "solid", "pulse", "spectrum", "bass")
@@ -632,13 +631,6 @@ class Manager(tk.Tk):
             self.language = load_language_preference()
         except (OSError, ValueError) as exc:
             self._language_preference_error = exc
-        # One window size for both languages: switching must not resize the
-        # window or reflow the form under the pointer. The width is also
-        # what the English labels have to fit in, so a longer one there
-        # would be truncated (a test guards this).
-        self.minsize(WINDOW_WIDTH, WINDOW_HEIGHT)
-        self.maxsize(WINDOW_WIDTH, WINDOW_HEIGHT)
-        self.resizable(False, False)
         self._busy = False
         self._config_load_failed = False
         self._live_job = None
@@ -650,6 +642,7 @@ class Manager(tk.Tk):
         ttk.Style().configure("Muted.TLabel", foreground="#8a8a8a")
         ttk.Style().configure("Section.TLabel", font=("", 9, "bold"))
         self._build_ui()
+        self._set_initial_geometry()
         if self._language_preference_error is not None:
             messagebox.showwarning(
                 translate(self.language, "language_load_title"),
@@ -665,6 +658,19 @@ class Manager(tk.Tk):
         self._refresh_status()
         if self.preview_enabled.get():
             self._preview_start()
+
+    def _set_initial_geometry(self):
+        """Fit the naturally scaled form to the available screen space."""
+        self.update_idletasks()
+        available_width = max(1, self.winfo_screenwidth() - 48)
+        available_height = max(1, self.winfo_screenheight() - 80)
+        min_width = min(WINDOW_WIDTH, available_width)
+        min_height = min(WINDOW_HEIGHT, available_height)
+        width = min(max(WINDOW_WIDTH, self.winfo_reqwidth()), available_width)
+        height = min(max(WINDOW_HEIGHT, self.winfo_reqheight()),
+                     available_height)
+        self.minsize(min_width, min_height)
+        self.geometry("%dx%d" % (width, height))
 
     def _build_ui(self):
         outer = ttk.Frame(self, padding=16)

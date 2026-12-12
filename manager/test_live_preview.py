@@ -595,25 +595,33 @@ class PreviewPollTests(unittest.TestCase):
         self.assertIn(translate("en", "policy_blend"),
                       window.overlay_mode_combo.cget("values"))
 
-    def test_the_window_keeps_one_size_in_both_languages(self):
-        """Switching language must not resize the window or clip a tab."""
+    def test_the_window_can_be_resized_in_both_languages(self):
         from manager import steamos_wled_manager as manager_module
 
         window = self.window
-        expected = "%dx%d" % (manager_module.WINDOW_WIDTH,
-                              manager_module.WINDOW_HEIGHT)
+        self.assertEqual(window.resizable(), (True, True))
+        window.update()
+        available_width = max(1, window.winfo_screenwidth() - 48)
+        available_height = max(1, window.winfo_screenheight() - 80)
+        expected_width = min(
+            max(manager_module.WINDOW_WIDTH, window.winfo_reqwidth()),
+            available_width)
+        expected_height = min(
+            max(manager_module.WINDOW_HEIGHT, window.winfo_reqheight()),
+            available_height)
+        self.assertEqual(
+            window.geometry().split("+")[0],
+            "%dx%d" % (expected_width, expected_height))
+        resized = "%dx%d" % (manager_module.WINDOW_WIDTH + 40,
+                             manager_module.WINDOW_HEIGHT + 40)
+        window.geometry(resized)
+        window.update()
+        self.assertEqual(window.geometry().split("+")[0], resized)
         for language in ("zh", "en"):
             window.language = language
             window._apply_language()
             window.update()
-            self.assertEqual(window.geometry().split("+")[0], expected)
-            for tab in (window.output_tab, window.events_tab,
-                        window.temperature_tab, window.audio_tab):
-                window.notebook.select(tab)
-                window.update()
-                with self.subTest(language=language, tab=str(tab)):
-                    self.assertLessEqual(tab.winfo_reqwidth(),
-                                         tab.winfo_width())
+            self.assertEqual(window.geometry().split("+")[0], resized)
 
     def test_no_combo_clips_its_longest_option(self):
         """A width that fits "Gradient" clips "低音炮（低频全亮）"."""
